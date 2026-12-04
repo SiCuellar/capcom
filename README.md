@@ -102,7 +102,7 @@ Any OpenAI-compatible server works. These are the built-in presets; `capcom setu
 | Hands-free | **double-tap** right ⌃; tap again to stop | **Super+Ctrl+X** toggles |
 | Cancel | **Esc** | Super+Ctrl+Esc (plain Hyprland binds) |
 
-To change the macOS key, set `[hotkey] push_to_talk` to `"fn"`, `"optright"`, `"cmdright"`, `"F13"` and so on. On Linux, the hotkey is whatever your compositor binds to `capcom start` / `capcom stop`.
+To change the macOS key, set `[hotkey] push_to_talk` to `"fn"`, `"optright"`, `"cmdright"`, `"F13"` and so on. To use more than one key—for example the MacBook keyboard when mobile and a Voyager key when docked—add `push_to_talk_alternates = ["F13"]`. On Linux, the hotkey is whatever your compositor binds to `capcom start` / `capcom stop`.
 
 ## Linux / Omarchy
 
@@ -142,6 +142,7 @@ device = "default"       # or part of a name from `capcom devices`
 
 [hotkey]                 # macOS only
 push_to_talk = "ctrlright"
+push_to_talk_alternates = ["F13"]  # optional; every listed key can start/stop dictation
 cancel = "escape"
 
 [ui]                     # macOS only

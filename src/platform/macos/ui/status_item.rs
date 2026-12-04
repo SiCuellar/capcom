@@ -239,7 +239,7 @@ impl StatusItem {
         let sep = || menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let header = add("Capcom — Ready", None);
-        add(&hotkey_hint(&cfg.hotkey.push_to_talk), None);
+        add(&hotkey_hint(&cfg.hotkey.push_to_talk, &cfg.hotkey.push_to_talk_alternates), None);
         if cfg.setup_problem().is_some() {
             sep();
             add("Set up Capcom…", Some(sel!(openSetup:)));
@@ -519,22 +519,25 @@ fn models_url(url: &str) -> String {
     format!("{}/v1/models", &url[..host_end])
 }
 
-/// "Hold right ⌃ to talk · double-tap for hands-free" for a handy-keys trigger name.
-fn hotkey_hint(trigger: &str) -> String {
-    let t = trigger.trim().to_ascii_lowercase();
-    let key = match t.as_str() {
-        "ctrlright" | "controlright" | "rightctrl" | "rightcontrol" => "right ⌃".into(),
-        "ctrlleft" | "controlleft" | "ctrl" | "control" => "⌃".into(),
-        "optright" | "optionright" | "altright" => "right ⌥".into(),
-        "optleft" | "optionleft" | "opt" | "option" | "alt" | "altleft" => "⌥".into(),
-        "cmdright" | "commandright" | "metaright" => "right ⌘".into(),
-        "cmdleft" | "commandleft" | "cmd" | "command" | "meta" => "⌘".into(),
-        "shiftright" => "right ⇧".into(),
-        "shiftleft" | "shift" => "⇧".into(),
-        "fn" | "globe" => "fn".into(),
-        _ => trigger.to_string(),
+/// "Hold right ⌃ or F13 to talk · double-tap for hands-free" for handy-keys trigger names.
+fn hotkey_hint(primary: &str, alternates: &[String]) -> String {
+    let display = |trigger: &str| {
+        let t = trigger.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "ctrlright" | "controlright" | "rightctrl" | "rightcontrol" => "right ⌃".into(),
+            "ctrlleft" | "controlleft" | "ctrl" | "control" => "⌃".into(),
+            "optright" | "optionright" | "altright" => "right ⌥".into(),
+            "optleft" | "optionleft" | "opt" | "option" | "alt" | "altleft" => "⌥".into(),
+            "cmdright" | "commandright" | "metaright" => "right ⌘".into(),
+            "cmdleft" | "commandleft" | "cmd" | "command" | "meta" => "⌘".into(),
+            "shiftright" => "right ⇧".into(),
+            "shiftleft" | "shift" => "⇧".into(),
+            "fn" | "globe" => "fn".into(),
+            _ => trigger.to_string(),
+        }
     };
-    format!("Hold {key} to talk · double-tap for hands-free")
+    let keys = std::iter::once(primary).chain(alternates.iter().map(String::as_str)).map(display).collect::<Vec<_>>().join(" or ");
+    format!("Hold {keys} to talk · double-tap for hands-free")
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -570,9 +573,10 @@ mod tests {
 
     #[test]
     fn hint_names_the_key() {
-        assert_eq!(hotkey_hint("ctrlright"), "Hold right ⌃ to talk · double-tap for hands-free");
-        assert!(hotkey_hint("fn").starts_with("Hold fn "));
-        assert!(hotkey_hint("F13").starts_with("Hold F13 "));
+        assert_eq!(hotkey_hint("ctrlright", &[]), "Hold right ⌃ to talk · double-tap for hands-free");
+        assert!(hotkey_hint("fn", &[]).starts_with("Hold fn "));
+        assert!(hotkey_hint("F13", &[]).starts_with("Hold F13 "));
+        assert_eq!(hotkey_hint("optright", &["F13".into()]), "Hold right ⌥ or F13 to talk · double-tap for hands-free");
     }
 
     #[test]

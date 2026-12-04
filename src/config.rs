@@ -57,7 +57,10 @@ pub struct AudioConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct HotkeyConfig {
+    /// Primary push-to-talk trigger (kept for backward compatibility).
     pub push_to_talk: String,
+    /// Additional triggers that behave exactly like `push_to_talk`.
+    pub push_to_talk_alternates: Vec<String>,
     pub cancel: String,
 }
 
@@ -131,7 +134,7 @@ impl Default for AudioConfig {
 
 impl Default for HotkeyConfig {
     fn default() -> Self {
-        Self { push_to_talk: "ctrlright".into(), cancel: "escape".into() }
+        Self { push_to_talk: "ctrlright".into(), push_to_talk_alternates: vec![], cancel: "escape".into() }
     }
 }
 
