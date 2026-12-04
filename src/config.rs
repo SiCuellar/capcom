@@ -356,37 +356,27 @@ pub fn set_audio_device_text(text: &str, name: &str) -> Result<String> {
 /// Replace `path` atomically with `contents` (mode 0600): write a sibling temp file, fsync it,
 /// then rename over the target, so a crash never leaves a truncated config. A symlinked `path`
 /// is resolved first, so the rename replaces the link's target and the link stays.
-fn write_private_atomic(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
     let target = match std::fs::canonicalize(path) {
         Ok(real) => real,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
         Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
     };
-    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty() && !p.exists()) {
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !parent.exists() {
         std::fs::create_dir_all(parent)?;
-    }
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.toml".into());
-    let tmp = target.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let res = (|| -> Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
-        let mut f = opts.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &target).with_context(|| format!("replacing {}", target.display()))?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
     }
-    res
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(contents.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&target).with_context(|| format!("replacing {}", target.display()))?;
+    Ok(())
 }
 
 /// Set `[audio] device` in the config file at `path` (created with defaults' layout if absent),

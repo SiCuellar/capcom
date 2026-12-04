@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod pill;
+mod shortcut_capture;
 pub mod status_item;
 
 use crate::ui::{UiComponent, UiEvent, UiSink};

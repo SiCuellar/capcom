@@ -60,6 +60,10 @@ impl History {
         Self::new(default_path(), keep)
     }
 
+    pub(crate) fn set_retention(&mut self, keep: usize) {
+        self.keep = keep.max(1);
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -97,19 +101,31 @@ impl History {
         Ok(self.read_last(1)?.pop())
     }
 
+    /// Replace or delete the newest matching record, using the full entry as a
+    /// precondition so a stale menu cannot mutate a different transcript.
+    pub fn update(&self, entry: &Entry, replacement: Option<&Entry>) -> Result<()> {
+        let content = std::fs::read_to_string(&self.path)?;
+        let mut lines: Vec<_> = content.lines().map(str::to_owned).collect();
+        let index = lines.iter().rposition(|line| serde_json::from_str::<Entry>(line).is_ok_and(|e| e == *entry))
+            .ok_or_else(|| anyhow::anyhow!("transcript is no longer in history"))?;
+        if let Some(replacement) = replacement {
+            lines[index] = serde_json::to_string(replacement)?;
+        } else {
+            lines.remove(index);
+        }
+        crate::config::write_private_atomic(&self.path, &(lines.join("\n") + "\n"))
+    }
+
     fn maybe_compact(&self) -> Result<()> {
         let s = std::fs::read_to_string(&self.path)?;
-        if s.lines().count() <= self.keep * 2 {
+        if s.lines().count() <= self.keep.saturating_mul(2) {
             return Ok(());
         }
         let keep: Vec<&str> = {
             let lines: Vec<&str> = s.lines().collect();
             lines[lines.len() - self.keep..].to_vec()
         };
-        let tmp = self.path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, keep.join("\n") + "\n")?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        crate::config::write_private_atomic(&self.path, &(keep.join("\n") + "\n"))
     }
 }
 
@@ -163,6 +179,24 @@ mod tests {
         let lines = std::fs::read_to_string(h.path()).unwrap().lines().count();
         assert!(lines <= 5, "{lines}");
         assert_eq!(h.last().unwrap().unwrap().raw, "t19");
+    }
+
+    #[test]
+    fn update_targets_exact_entry_and_keeps_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(dir.path().join("history.jsonl"), 10);
+        let first = e("first");
+        let second = e("second"); // Same millisecond as first.
+        history.append(&first).unwrap();
+        history.append(&second).unwrap();
+        let replacement = e("replacement");
+        history.update(&first, Some(&replacement)).unwrap();
+        assert!(history.update(&first, None).is_err());
+        assert_eq!(history.read_last(10).unwrap(), [replacement.clone(), second.clone()]);
+        history.update(&second, None).unwrap();
+        assert_eq!(history.read_last(10).unwrap(), [replacement]);
+        assert_eq!(std::fs::metadata(history.path()).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

@@ -44,6 +44,7 @@ struct Driver {
     mode: DemoMode,
     listen_s: f64,
     step: u8,
+    hands_free: bool,
     mic: Option<CpalSource>,
     level: Arc<AtomicU32>,
     last_print: f64,
@@ -78,12 +79,22 @@ impl Driver {
             }
         }
         if self.step == 0 {
+            let microphone = if self.mode == DemoMode::Synthetic {
+                Some("MacBook Pro Microphone".into())
+            } else {
+                self.mic.as_ref().and_then(|source| source.device_name().map(str::to_owned))
+            };
+            self.send(UiEvent::Recording { microphone, started: Instant::now() });
             self.send(UiEvent::State(UiState::Listening));
             println!("[{t:6.2}s] placed: {}", self.pill.last_placement());
             self.step = 1;
         }
         if self.step == 1 {
             if t < l {
+                if self.mode == DemoMode::Synthetic && !self.hands_free && t >= l * 0.5 {
+                    self.hands_free = true;
+                    self.send(UiEvent::HandsFree);
+                }
                 let lv = match self.mode {
                     DemoMode::Synthetic => fake_speech(t as f32),
                     DemoMode::Mic => f32::from_bits(self.level.load(Ordering::Relaxed)),
@@ -104,18 +115,22 @@ impl Driver {
             self.send(UiEvent::State(UiState::Processing));
             self.step = 2;
         }
-        if self.step == 2 && t >= l + 1.5 {
-            self.send(UiEvent::State(UiState::Done));
+        if self.step == 2 && t >= l + 0.75 && self.mode == DemoMode::Synthetic {
+            self.send(UiEvent::TranscriptionRetry);
             self.step = 3;
         }
-        if self.step == 3 && t >= l + 2.5 {
+        if matches!(self.step, 2 | 3) && t >= l + 1.5 {
+            self.send(UiEvent::State(UiState::Done));
+            self.step = 4;
+        }
+        if self.step == 4 && t >= l + 2.5 {
             if self.mode == DemoMode::Mic {
                 return false;
             }
             self.send(UiEvent::Error("demo: ASR endpoint unreachable".into()));
-            self.step = 4;
+            self.step = 5;
         }
-        !(self.step == 4 && t >= l + 4.0)
+        !(self.step == 5 && t >= l + 4.0)
     }
 }
 
@@ -168,13 +183,14 @@ pub fn run(mode: DemoMode, seconds: Option<f64>, audio: &AudioConfig, position: 
         mode,
         listen_s,
         step: 0,
+        hands_free: false,
         mic,
         level,
         last_print: -1.0,
         snaps: {
             let l = listen_s;
-            let mut v = vec![(0.08, "appear"), (l * 0.3, "listen-1"), (l * 0.55, "listen-2"), (l * 0.8, "listen-3")];
-            v.extend([(l + 0.5, "processing-1"), (l + 1.0, "processing-2"), (l + 1.62, "done-fade")]);
+            let mut v = vec![(0.08, "appear"), (l * 0.3, "recording"), (l * 0.8, "hands-free")];
+            v.extend([(l + 0.5, "transcribing"), (l + 1.0, "retrying"), (l + 1.62, "done-fade")]);
             if mode == DemoMode::Synthetic {
                 v.extend([(l + 2.55, "error-1"), (l + 2.9, "error-2"), (l + 3.55, "error-fade")]);
             }

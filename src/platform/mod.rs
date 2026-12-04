@@ -48,11 +48,16 @@ pub enum HotkeyEvent {
     Stop,
     Toggle,
     Cancel,
+    HandsFree,
 }
 
 /// Optional global hotkey source. `run` blocks (own thread) and forwards events on `tx`.
 pub trait Hotkey: Send + Sync {
-    fn run(&mut self, tx: tokio::sync::mpsc::UnboundedSender<HotkeyEvent>) -> Result<()>;
+    fn run(
+        &mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<HotkeyEvent>,
+        config: &dyn Fn() -> Option<crate::config::HotkeyConfig>,
+    ) -> Result<()>;
 }
 
 /// Everything the daemon needs from the OS.

@@ -22,7 +22,7 @@ pub mod demo;
 pub mod placement;
 
 use crate::config::PillPosition;
-use crate::ui::{UiComponent, UiEvent};
+use crate::ui::{UiComponent, UiEvent, UiState};
 use placement::{Anchor, Placement, ScreenGeom};
 use anim::{Animator, Frame, BARS, BAR_GAP, BAR_MIN_H, BAR_W};
 use block2::RcBlock;
@@ -34,16 +34,16 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGPath};
-use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer};
-use objc2_quartz_core::{CALayer, CATransaction, CATransform3D};
+use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer};
+use objc2_quartz_core::{kCATruncationEnd, CALayer, CATextLayer, CATransaction, CATransform3D};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 /// Visible capsule size (points).
-pub const PILL_W: f64 = 112.0;
-pub const PILL_H: f64 = 32.0;
+pub const PILL_W: f64 = 246.0;
+pub const PILL_H: f64 = 54.0;
 /// Transparent margin around the capsule so its shadow is not clipped by the window.
 const MARGIN: f64 = 18.0;
 const FPS: f64 = 60.0;
@@ -57,6 +57,11 @@ struct Inner {
     panel: Retained<NSPanel>,
     capsule: Retained<CALayer>,
     bars: Vec<Retained<CALayer>>,
+    title: Retained<CATextLayer>,
+    detail: Retained<CATextLayer>,
+    started: Option<Instant>,
+    hands_free: bool,
+    last_second: Option<u64>,
     timer: Option<Retained<NSTimer>>,
     anim: Animator,
     last: Instant,
@@ -142,7 +147,7 @@ impl Pill {
         root.addSublayer(&capsule);
 
         let total = BARS as f64 * BAR_W + (BARS as f64 - 1.0) * BAR_GAP;
-        let x0 = (PILL_W - total) / 2.0 + BAR_W / 2.0;
+        let x0 = PILL_W - 16.0 - total + BAR_W / 2.0;
         let white = cg([1.0, 1.0, 1.0, 1.0]);
         let bars = (0..BARS)
             .map(|i| {
@@ -157,12 +162,22 @@ impl Pill {
             })
             .collect();
 
+        let title = text_layer(scale, 13.0, 29.0, PILL_W - total - 41.0, [1.0, 1.0, 1.0, 1.0]);
+        let detail = text_layer(scale, 11.0, 10.0, PILL_W - total - 41.0, [0.83, 0.83, 0.85, 1.0]);
+        capsule.addSublayer(&title);
+        capsule.addSublayer(&detail);
+
         let inner = Rc::new_cyclic(|weak| {
             RefCell::new(Inner {
                 mtm,
                 panel,
                 capsule,
                 bars,
+                title,
+                detail,
+                started: None,
+                hands_free: false,
+                last_second: None,
                 timer: None,
                 anim: Animator::new(),
                 last: Instant::now(),
@@ -223,12 +238,56 @@ impl Pill {
     }
 }
 
+fn text_layer(scale: f64, font_size: f64, y: f64, width: f64, color: [f64; 4]) -> Retained<CATextLayer> {
+    let layer = CATextLayer::layer();
+    layer.setContentsScale(scale);
+    layer.setFontSize(font_size);
+    layer.setForegroundColor(Some(&cg(color)));
+    layer.setFrame(CGRect::new(CGPoint::new(16.0, y), CGSize::new(width, 16.0)));
+    unsafe { layer.setTruncationMode(kCATruncationEnd) };
+    layer
+}
+
+fn set_label(layer: &CATextLayer, label: &str) {
+    // SAFETY: CATextLayer accepts NSString and retains its value.
+    unsafe { layer.setString(Some(&NSString::from_str(label))) };
+}
+
 impl UiComponent for Pill {
     fn handle(&mut self, ev: &UiEvent) {
-        if let UiEvent::Error(msg) = ev {
-            tracing::debug!("pill error flash: {msg}");
-        }
         let mut inner = self.inner.borrow_mut();
+        match ev {
+            UiEvent::Recording { microphone, started } => {
+                inner.started = Some(*started);
+                set_label(&inner.detail, microphone.as_deref().unwrap_or("Microphone"));
+            }
+            UiEvent::HandsFree => {
+                inner.hands_free = true;
+                inner.last_second = None;
+            }
+            UiEvent::State(UiState::Listening) => {
+                if inner.started.is_none() {
+                    inner.started = Some(Instant::now());
+                    set_label(&inner.detail, "Microphone");
+                }
+                inner.last_second = None;
+                inner.update_elapsed();
+            }
+            UiEvent::State(UiState::Processing) => inner.set_status("Transcribing", ""),
+            UiEvent::TranscriptionRetry => inner.set_status("Retrying transcription", "Reconnecting to server"),
+            UiEvent::State(UiState::Done) => inner.set_status("Transcript ready", ""),
+            UiEvent::State(UiState::Cancelled) => inner.set_status("Recording discarded", ""),
+            UiEvent::State(UiState::Idle) => {
+                inner.started = None;
+                inner.hands_free = false;
+            }
+            UiEvent::Error(msg) => {
+                tracing::debug!("pill error flash: {msg}");
+                inner.set_status("Dictation error", "Details in menu bar");
+            }
+            UiEvent::ConfigChanged(cfg) => inner.position = cfg.ui.pill_position,
+            _ => {}
+        }
         if inner.anim.event(ev) {
             inner.ensure_shown();
         }
@@ -236,6 +295,23 @@ impl UiComponent for Pill {
 }
 
 impl Inner {
+    fn set_status(&mut self, title: &str, detail: &str) {
+        self.started = None;
+        self.hands_free = false;
+        set_label(&self.title, title);
+        set_label(&self.detail, detail);
+    }
+
+    fn update_elapsed(&mut self) {
+        let Some(started) = self.started else { return };
+        let seconds = started.elapsed().as_secs();
+        if self.last_second != Some(seconds) {
+            self.last_second = Some(seconds);
+            let mode = if self.hands_free { "Hands-free" } else { "Recording" };
+            set_label(&self.title, &format!("{mode}  {}:{:02}", seconds / 60, seconds % 60));
+        }
+    }
+
     fn ensure_shown(&mut self) {
         if !self.on_screen {
             self.place();
@@ -274,6 +350,8 @@ impl Inner {
         if let Some(screen) = screens.get(p.screen) {
             let scale = screen.backingScaleFactor();
             self.capsule.setContentsScale(scale);
+            self.title.setContentsScale(scale);
+            self.detail.setContentsScale(scale);
             for b in &self.bars {
                 b.setContentsScale(scale);
             }
@@ -281,6 +359,7 @@ impl Inner {
     }
 
     fn frame(&mut self) {
+        self.update_elapsed();
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;

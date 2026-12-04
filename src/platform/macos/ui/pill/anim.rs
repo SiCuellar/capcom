@@ -128,6 +128,7 @@ impl Animator {
                 self.phase = Phase::Error { t: 0.0 };
                 self.target_level = 0.0;
             }
+            _ => {}
         }
         !self.is_hidden()
     }

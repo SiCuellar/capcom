@@ -297,6 +297,15 @@ impl CpalSource {
         Ok(s)
     }
 
+    /// Resolve the same device selection used when opening a stream.
+    /// Identity distinguishes devices that share a display name.
+    pub fn selected_device(cfg: &AudioConfig) -> Option<(String, String)> {
+        let device = find_device(&cpal::default_host(), &cfg.device).ok()?;
+        let name = device_name(&device);
+        let identity = device.id().map(|id| id.to_string()).unwrap_or_else(|_| name.clone());
+        Some((identity, name))
+    }
+
     pub fn stats(&self) -> &CaptureStats {
         &self.stats
     }
@@ -320,7 +329,7 @@ impl CpalSource {
         let shared = Arc::new(Shared {
             rec: Mutex::new(Recorder::new(preroll, max)),
             dead: AtomicBool::new(false),
-            gen: std::sync::atomic::AtomicU64::new(self.shared.as_ref().map(|s| s.gen.load(Ordering::Relaxed)).unwrap_or(0)),
+            gen: std::sync::atomic::AtomicU64::new(0),
             t0: Mutex::new(Instant::now()),
             first_after: Mutex::new(None),
         });
@@ -455,7 +464,9 @@ impl AudioSource for CpalSource {
         self.ensure_open()?;
         let (sh, open) = (self.shared.clone().unwrap(), self.open.as_ref().unwrap());
         let (rate, ch) = (open.rate as usize, open.channels as usize);
-        let gen = sh.gen.fetch_add(1, Ordering::Relaxed) + 1;
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let gen = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        sh.gen.store(gen, Ordering::Relaxed);
         *sh.t0.lock().unwrap_or_else(|e| e.into_inner()) = t0;
         *sh.first_after.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Begin the clip *before* play() so not a single early sample is missed.
@@ -519,12 +530,27 @@ impl AudioSource for CpalSource {
         self.shared.as_ref().is_some_and(|s| s.rec().got_samples())
     }
 
+    fn device_name(&self) -> Option<&str> {
+        self.open.as_ref().map(|open| open.device.as_str())
+    }
+
     fn generation(&self) -> u64 {
         self.shared.as_ref().map(|s| s.gen.load(Ordering::Relaxed)).unwrap_or(0)
     }
 
     fn emits_live_event(&self) -> bool {
         self.events.is_some()
+    }
+
+    fn refresh_device(&mut self) {
+        if self.shared.as_ref().is_some_and(|sh| sh.rec().is_recording()) {
+            if self.pending_device.is_none() {
+                self.pending_device = Some(self.cfg.device.clone());
+            }
+        } else {
+            let name = self.cfg.device.clone();
+            self.apply_device(&name);
+        }
     }
 
     fn set_device(&mut self, name: &str) -> Result<()> {

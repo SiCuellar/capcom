@@ -51,9 +51,14 @@ impl AsrClient {
 
     /// Transcribe in-memory WAV bytes. 30 s timeout; one retry on connect error.
     pub async fn transcribe(&self, wav: Vec<u8>) -> Result<String, AsrError> {
+        self.transcribe_with_retry(wav, || {}).await
+    }
+
+    pub(crate) async fn transcribe_with_retry(&self, wav: Vec<u8>, on_retry: impl FnOnce()) -> Result<String, AsrError> {
         match self.try_once(&wav).await {
             Err(AsrError::Connect(e)) => {
                 tracing::warn!("ASR connect error ({e}); retrying once");
+                on_retry();
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 self.try_once(&wav).await
             }
@@ -147,6 +152,20 @@ mod tests {
         let base = mock_http(vec![(200, r#"{"text":"hi there"}"#.into())]).await;
         let c = AsrClient::new(http_client(), &base, "m", "k");
         assert_eq!(c.transcribe(vec![0; 100]).await.unwrap(), "hi there");
+    }
+
+    #[tokio::test]
+    async fn connection_retry_notifies_the_caller_once() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        // The port stays bound without accepting connections.
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let http = Client::builder().no_proxy().connect_timeout(Duration::from_millis(100)).build().unwrap();
+        let client = AsrClient::new(http, &url, "m", "");
+        let mut retries = 0;
+        let result = client.transcribe_with_retry(vec![0; 10], || retries += 1).await;
+        assert!(matches!(result, Err(AsrError::Connect(_))));
+        assert_eq!(retries, 1);
     }
 
     #[tokio::test]

@@ -29,6 +29,10 @@ pub trait AudioSource: Send {
     fn first_sample_received(&self) -> bool {
         true
     }
+    /// Display name of the device actually open for this clip.
+    fn device_name(&self) -> Option<&str> {
+        None
+    }
     /// Identifies the current clip; capture events carry it so stale ones can be ignored.
     fn generation(&self) -> u64 {
         0
@@ -38,6 +42,9 @@ pub trait AudioSource: Send {
     fn emits_live_event(&self) -> bool {
         false
     }
+    /// Re-resolve the existing selection after the system's input devices change.
+    fn refresh_device(&mut self) {}
+
     /// Switch to the input device named by a config `audio.device` value (`"default"` or a
     /// name). Takes effect from the next clip; a clip in progress keeps its device.
     fn set_device(&mut self, _name: &str) -> Result<()> {
