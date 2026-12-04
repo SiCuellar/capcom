@@ -20,13 +20,14 @@ struct Inner {
     state: State,
     audio: Option<Box<dyn AudioSource>>,
     last: Option<Outcome>,
+    last_entry: Option<Entry>,
 }
 
 pub struct Daemon {
-    cfg: Config,
-    clients: Clients,
+    settings: Mutex<(Config, Clients)>,
+    capture_tx: Option<tokio::sync::mpsc::UnboundedSender<CaptureEvent>>,
     platform: Arc<Platform>,
-    history: History,
+    history: Mutex<History>,
     inner: Mutex<Inner>,
     ui: Arc<dyn UiSink>,
     /// Bumped on every UI emission; a delayed "settle back to Idle" only fires if nothing newer
@@ -41,13 +42,13 @@ const SETTLE_ERROR: Duration = Duration::from_millis(2500);
 
 impl Daemon {
     pub fn new(cfg: Config, clients: Clients, platform: Platform, audio: Option<Box<dyn AudioSource>>) -> Self {
-        let history = History::open_default(cfg.history.keep);
+        let history = Mutex::new(History::open_default(cfg.history.keep));
         Self {
-            cfg,
-            clients,
+            settings: Mutex::new((cfg, clients)),
+            capture_tx: None,
             platform: Arc::new(platform),
             history,
-            inner: Mutex::new(Inner { state: State::Idle, audio, last: None }),
+            inner: Mutex::new(Inner { state: State::Idle, audio, last: None, last_entry: None }),
             ui: Arc::new(NullSink),
             ui_gen: Arc::new(AtomicU64::new(0)),
         }
@@ -59,6 +60,34 @@ impl Daemon {
         self
     }
 
+    fn config(&self) -> Config {
+        self.settings.lock().unwrap().0.clone()
+    }
+
+    fn history(&self) -> std::sync::MutexGuard<'_, History> {
+        self.history.lock().unwrap()
+    }
+
+    fn install_config(&self, cfg: Config) -> Result<()> {
+        validate_config(&cfg)?;
+        let clients = Clients::from_config(&cfg)?;
+        let mut inner = self.inner.lock().unwrap();
+        anyhow::ensure!(inner.state == State::Idle, "dictation is active");
+        let mut settings = self.settings.lock().unwrap();
+        if settings.0.setup_problem().is_none() {
+            anyhow::ensure!(cfg.setup_problem().is_none(), "configured endpoint or model is missing");
+        }
+        if cfg.audio != settings.0.audio || inner.audio.is_none() {
+            let mut src = CpalSource::new(&cfg.audio, self.capture_tx.clone())?;
+            attach_meter(&mut src, &self.ui);
+            inner.audio = Some(Box::new(src));
+        }
+        self.history().set_retention(cfg.history.keep);
+        *settings = (cfg.clone(), clients);
+        self.ui.send(UiEvent::ConfigChanged(Box::new(cfg)));
+        Ok(())
+    }
+
     fn state(&self) -> State {
         self.inner.lock().unwrap().state
     }
@@ -66,7 +95,7 @@ impl Daemon {
     /// Apply an event under the lock, returning the action.
     fn apply(&self, ev: Event) -> (State, Action) {
         let mut g = self.inner.lock().unwrap();
-        let (s, a) = step(g.state, ev, self.cfg.audio.min_clip_ms);
+        let (s, a) = step(g.state, ev, self.settings.lock().unwrap().0.audio.min_clip_ms);
         g.state = s;
         (s, a)
     }
@@ -100,10 +129,7 @@ impl Daemon {
         match req {
             Request::Start => self.cmd_start(),
             Request::Stop => self.cmd_stop(),
-            Request::Toggle => match self.state() {
-                State::Recording => self.cmd_stop(),
-                _ => self.cmd_start(),
-            },
+            Request::Toggle => self.cmd_toggle(),
             Request::Cancel => self.cmd_cancel(),
             Request::Status => {
                 let g = self.inner.lock().unwrap();
@@ -114,10 +140,13 @@ impl Daemon {
                 Response::ok_data(g.state, json!({ "has_audio_source": g.audio.is_some(), "last": last }))
             }
             Request::PasteLast => self.cmd_paste_last().await,
-            Request::History { n } => match self.history.read_last(n) {
-                Ok(v) => Response::ok_data(self.state(), json!(v)),
-                Err(e) => Response::err(e.to_string()),
-            },
+            Request::History { n } => {
+                let entries = self.history().read_last(n);
+                match entries {
+                    Ok(v) => Response::ok_data(self.state(), json!(v)),
+                    Err(e) => Response::err(e.to_string()),
+                }
+            }
             Request::SetDevice { name } => {
                 let mut g = self.inner.lock().unwrap();
                 match g.audio.as_mut().map(|a| a.set_device(&name)) {
@@ -126,12 +155,58 @@ impl Daemon {
                     None => Response::err("no audio source on this platform yet"),
                 }
             }
+            Request::PasteTranscript { entry } => {
+                if self.state() != State::Idle {
+                    return Response::err("dictation is active");
+                }
+                if !self.has_transcript(&entry) {
+                    return Response::err("transcript is no longer available");
+                }
+                match self.paste(entry.final_text).await {
+                    Ok(()) => Response::ok(self.state()),
+                    Err(e) => Response::err(format!("paste failed: {e}")),
+                }
+            }
+            Request::DeleteTranscript { entry } => {
+                let result = self.history().update(&entry, None);
+                match result {
+                    Ok(()) => {
+                        let mut g = self.inner.lock().unwrap();
+                        if g.last_entry.as_ref() == Some(&entry) {
+                            g.last_entry = None;
+                            g.last = None;
+                        }
+                        self.ui.send(UiEvent::HistoryChanged);
+                        Response::ok(g.state)
+                    }
+                    Err(e) => Response::err(e.to_string()),
+                }
+            }
+            Request::ReprocessTranscript { entry } => self.reprocess(entry).await,
+            #[cfg(target_os = "macos")]
+            Request::SaveHotkey { slot, expected, trigger } => {
+                match crate::platform::macos::save_hotkey(slot, &expected, trigger.as_deref()) {
+                    Ok(()) => Response::ok(self.state()),
+                    Err(e) => Response::err(e.to_string()),
+                }
+            }
             Request::DebugTranscribe { path } => self.cmd_debug_transcribe(path).await,
         }
     }
 
+    fn cmd_toggle(self: &Arc<Self>) -> Response {
+        if self.state() == State::Recording {
+            return self.cmd_stop();
+        }
+        let response = self.cmd_start();
+        if response.state == Some(State::Recording) {
+            self.ui.send(UiEvent::HandsFree);
+        }
+        response
+    }
+
     fn cmd_start(self: &Arc<Self>) -> Response {
-        if let Some(p) = self.cfg.setup_problem() {
+        if let Some(p) = self.config().setup_problem() {
             if self.state() == State::Idle {
                 self.fb(FeedbackEvent::Error(p.clone()));
                 return Response::err(p);
@@ -146,6 +221,8 @@ impl Daemon {
         let (s, a) = self.apply(Event::Start);
         match a {
             Action::BeginCapture => {
+                // A prior result's settle timer must not reset this clip's UI while the mic opens.
+                self.ui_gen.fetch_add(1, Ordering::SeqCst);
                 let res = self.inner.lock().unwrap().audio.as_mut().map(|a| (a.start(), a.emits_live_event()));
                 let live_deferred = match res {
                     Some((Err(e), _)) => {
@@ -213,13 +290,15 @@ impl Daemon {
         match ev {
             CaptureEvent::Live { gen, after } if current && gen == self.audio_generation() => {
                 tracing::debug!("capture live after {} ms", after.as_millis());
+                let microphone = self.inner.lock().unwrap().audio.as_ref().and_then(|a| a.device_name().map(str::to_owned));
+                self.ui.send(UiEvent::Recording { microphone, started: std::time::Instant::now() - after });
                 self.fb(FeedbackEvent::RecordingStarted);
             }
             CaptureEvent::MaxSecondsReached { gen } if current && gen == self.audio_generation() => {
                 // Never silently drop: process what we have and tell the user why it ended.
                 self.fb(FeedbackEvent::Notify(format!(
                     "Recording stopped at the {} s limit; transcribing what was captured",
-                    self.cfg.audio.max_seconds
+                    self.config().audio.max_seconds
                 )));
                 let _ = self.cmd_stop();
             }
@@ -262,7 +341,9 @@ impl Daemon {
                     }
                     Err(e) => {
                         self.apply(Event::AsrFailed);
-                        Response::err(format!("wav encode failed: {e}"))
+                        let error = format!("wav encode failed: {e}");
+                        self.fb(FeedbackEvent::Error(error.clone()));
+                        Response::err(error)
                     }
                 }
             }
@@ -285,8 +366,45 @@ impl Daemon {
         Response::ok(s)
     }
 
+    fn has_transcript(&self, entry: &Entry) -> bool {
+        let cfg = self.config();
+        cfg.history.enabled && self.history().read_last(cfg.history.keep).is_ok_and(|entries| entries.contains(entry))
+    }
+
+    async fn reprocess(&self, entry: Entry) -> Response {
+        let (cfg, clients) = self.settings.lock().unwrap().clone();
+        if !cfg.cleanup.enabled || cfg.setup_problem().is_some() || entry.raw.is_empty() || !self.has_transcript(&entry) {
+            return Response::err("transcript or cleanup is unavailable");
+        }
+        let mut outcome = pipeline::clean_transcript(Outcome {
+            raw: entry.raw.clone(),
+            final_text: entry.raw.clone(),
+            timings: pipeline::Timings { asr_ms: entry.asr_ms, cleanup_ms: 0 },
+            ..Outcome::default()
+        }, &clients).await;
+        if let Some(error) = outcome.error.take() {
+            return Response::err(format!("cleanup failed: {error}"));
+        }
+        if !self.has_transcript(&entry) {
+            return Response::err("transcript is no longer available");
+        }
+        let mut updated = Entry::from_outcome(&outcome);
+        updated.ts_ms = entry.ts_ms;
+        if let Err(e) = self.history().update(&entry, Some(&updated)) {
+            return Response::err(e.to_string());
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.last_entry.as_ref() == Some(&entry) {
+            g.last_entry = Some(updated);
+            g.last = Some(outcome);
+        }
+        self.ui.send(UiEvent::HistoryChanged);
+        Response::ok(g.state)
+    }
+
     async fn cmd_paste_last(self: &Arc<Self>) -> Response {
-        match self.history.last() {
+        let entry = self.history().last();
+        match entry {
             Ok(Some(e)) if !e.final_text.is_empty() => match self.paste(e.final_text).await {
                 Ok(()) => Response::ok(self.state()),
                 Err(e) => Response::err(format!("paste failed: {e}")),
@@ -323,7 +441,10 @@ impl Daemon {
 
     /// Transcribing -> (Cleaning) -> Pasting -> Idle. History is written *before* pasting.
     async fn run_pipeline(self: &Arc<Self>, wav: Vec<u8>) -> Outcome {
-        let o = pipeline::process(wav, &self.cfg, &self.clients).await;
+        let (cfg, clients) = self.settings.lock().unwrap().clone();
+        let o = pipeline::process_with_retry(wav, &cfg, &clients, || {
+            self.ui.send(UiEvent::TranscriptionRetry);
+        }).await;
         let asr_failed = o.raw.is_empty() && o.error.is_some();
         let skipped = !o.cleanup_used && o.error.is_none();
 
@@ -336,12 +457,22 @@ impl Daemon {
             self.apply(if o.cleanup_used { Event::CleanupDone } else { Event::CleanupFailed })
         };
 
-        if self.cfg.history.enabled && !o.final_text.is_empty() {
-            if let Err(e) = self.history.append(&Entry::from_outcome(&o)) {
-                tracing::warn!("history append failed: {e}");
+        let mut last_entry = None;
+        if cfg.history.enabled && !o.final_text.is_empty() {
+            let entry = Entry::from_outcome(&o);
+            match self.history().append(&entry) {
+                Ok(()) => {
+                    last_entry = Some(entry);
+                    self.ui.send(UiEvent::HistoryChanged);
+                }
+                Err(e) => tracing::warn!("history append failed: {e}"),
             }
         }
-        self.inner.lock().unwrap().last = Some(o.clone());
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.last = Some(o.clone());
+            inner.last_entry = last_entry;
+        }
 
         match action {
             Action::NotifyError => {
@@ -362,6 +493,127 @@ impl Daemon {
             _ => {}
         }
         o
+    }
+}
+
+fn attach_meter(src: &mut CpalSource, ui: &Arc<dyn UiSink>) {
+    let ui = ui.clone();
+    src.set_level_sink(Some(Arc::new(move |level| ui.send(UiEvent::Level(level)))));
+}
+
+fn validate_config(cfg: &Config) -> Result<()> {
+    audio::capture::MicMode::parse(&cfg.audio.mic_mode)?;
+    anyhow::ensure!(cfg.audio.max_seconds > 0 && cfg.audio.max_seconds <= 86_400, "audio.max_seconds must be between 1 and 86400");
+    anyhow::ensure!(cfg.audio.preroll_ms <= 60_000, "audio.preroll_ms must be at most 60000");
+    for (field, endpoint) in [("asr_url", &cfg.server.asr_url), ("llm_url", &cfg.server.llm_url)] {
+        if !endpoint.is_empty() {
+            let valid = reqwest::Url::parse(endpoint).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
+            anyhow::ensure!(valid, "server.{field} must be an HTTP or HTTPS URL");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::MacHotkey::parse(&cfg.hotkey)?;
+    Ok(())
+}
+
+// A missing or unreadable file is an error after it has existed. Distinguish that from
+// a fresh install, whose default settings are valid until setup creates the file.
+fn read_reload_candidate(path: &std::path::Path, previously_present: bool) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !previously_present => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn sidecar_stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(crate::config::expand_tilde(path)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+impl Daemon {
+    fn watch_config(self: &Arc<Self>, path: std::path::PathBuf) -> tokio::task::JoinHandle<()> {
+        let me = self.clone();
+        let mut seen_file = path.exists();
+        let mut last_input = None;
+        let mut pending = None;
+        let mut last_error = None;
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(500));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                if me.state() != State::Idle {
+                    continue;
+                }
+                let source = read_reload_candidate(&path, seen_file).map_err(|e| e.to_string());
+                seen_file |= matches!(&source, Ok(Some(_)));
+                let parsed = match &source {
+                    Ok(Some(text)) => Config::from_toml(text).map_err(|_| "Malformed config.toml".to_owned()),
+                    Ok(None) => Ok(me.config()),
+                    Err(e) => Err(format!("Cannot read config.toml: {e}")),
+                };
+                let stamps = parsed.as_ref().ok().map(|cfg| {
+                    (sidecar_stamp(&cfg.server.api_key_file), sidecar_stamp(&cfg.cleanup.prompt_file))
+                });
+                let input = (source, stamps);
+                if last_input.as_ref() == Some(&input) {
+                    pending = None;
+                    continue;
+                }
+                // Coalesce editor saves and setup's separate key/prompt writes.
+                if pending.as_ref() != Some(&input) {
+                    pending = Some(input);
+                    continue;
+                }
+                last_input = pending.take();
+                let error = parsed.and_then(|cfg| {
+                    me.install_config(cfg).map_err(|e| e.to_string())
+                }).err();
+                if error != last_error {
+                    if let Some(e) = &error {
+                        tracing::warn!("config reload rejected: {e}");
+                    }
+                    me.ui.send(UiEvent::ConfigError(error.clone()));
+                    last_error = error;
+                }
+            }
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn watch_audio_devices(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut previous = None;
+            let mut ticks = tokio::time::interval(Duration::from_secs(2));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let audio = me.config().audio;
+                let probe = audio.clone();
+                let Ok(selected) = tokio::task::spawn_blocking(move || CpalSource::selected_device(&probe)).await else { continue };
+                if audio != me.config().audio {
+                    continue;
+                }
+                if let Some((prior_setting, prior_device)) = &previous {
+                    if prior_device != &selected {
+                        if prior_setting == &audio.device {
+                            if let Some(src) = me.inner.lock().unwrap().audio.as_mut() {
+                                src.refresh_device();
+                            }
+                        }
+                        let message = match &selected {
+                            Some((_, name)) => format!("Microphone: {name}"),
+                            None => "Selected microphone is unavailable".into(),
+                        };
+                        me.platform.feedback.event(FeedbackEvent::Notify(message));
+                        me.ui.send(UiEvent::AudioDeviceChanged);
+                    }
+                }
+                previous = Some((audio.device, selected));
+            }
+        });
     }
 }
 
@@ -389,11 +641,10 @@ pub async fn run(cfg: Config) -> Result<()> {
 pub async fn run_with(cfg: Config, ui: Arc<dyn UiSink>, shutdown: impl Future<Output = ()>) -> Result<()> {
     let clients = Clients::from_config(&cfg)?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let audio: Option<Box<dyn AudioSource>> = match CpalSource::new(&cfg.audio, Some(tx)) {
+    let audio: Option<Box<dyn AudioSource>> = match CpalSource::new(&cfg.audio, Some(tx.clone())) {
         Ok(mut src) => {
             // Live mic level -> pill waveform (called ~30 Hz on the audio thread, only while recording).
-            let level_ui = ui.clone();
-            src.set_level_sink(Some(Arc::new(move |l| level_ui.send(UiEvent::Level(l)))));
+            attach_meter(&mut src, &ui);
             Some(Box::new(src))
         }
         Err(e) => {
@@ -403,7 +654,12 @@ pub async fn run_with(cfg: Config, ui: Arc<dyn UiSink>, shutdown: impl Future<Ou
     };
     let mut platform = Platform::detect_with(&cfg.hotkey);
     let hotkey = platform.hotkey.take();
-    let daemon = Arc::new(Daemon::new(cfg, clients, platform, audio).with_ui(ui.clone()));
+    let mut daemon = Daemon::new(cfg, clients, platform, audio).with_ui(ui.clone());
+    daemon.capture_tx = Some(tx);
+    let daemon = Arc::new(daemon);
+    daemon.watch_config(crate::config::config_path());
+    #[cfg(target_os = "macos")]
+    daemon.watch_audio_devices();
     daemon.spawn_capture_events(rx);
     daemon.spawn_hotkey(hotkey);
     let path = ipc::socket_path();
@@ -415,6 +671,7 @@ pub async fn run_with(cfg: Config, ui: Arc<dyn UiSink>, shutdown: impl Future<Ou
     });
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     ui.send(UiEvent::State(UiState::Idle));
+    ui.send(UiEvent::HistoryChanged);
     let res = tokio::select! {
         r = serve => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
@@ -440,8 +697,10 @@ impl Daemon {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings = Arc::downgrade(self);
+        let config = move || settings.upgrade().map(|d| d.settings.lock().unwrap().0.hotkey.clone());
         let spawned = std::thread::Builder::new().name("capcom-hotkey".into()).spawn(move || {
-            if let Err(e) = hk.run(tx) {
+            if let Err(e) = hk.run(tx, &config) {
                 tracing::error!("hotkey disabled: {e:#}");
             }
         });
@@ -455,11 +714,14 @@ impl Daemon {
                 let resp = match ev {
                     HotkeyEvent::Start => me.cmd_start(),
                     HotkeyEvent::Stop => me.cmd_stop(),
-                    HotkeyEvent::Toggle => match me.state() {
-                        State::Recording => me.cmd_stop(),
-                        _ => me.cmd_start(),
-                    },
+                    HotkeyEvent::Toggle => me.cmd_toggle(),
                     HotkeyEvent::Cancel => me.cmd_cancel(),
+                    HotkeyEvent::HandsFree => {
+                        if me.state() == State::Recording {
+                            me.ui.send(UiEvent::HandsFree);
+                        }
+                        Response::ok(me.state())
+                    }
                 };
                 if !resp.ok {
                     tracing::debug!("hotkey {ev:?}: {:?}", resp.error);
@@ -537,6 +799,85 @@ mod tests {
             cleanup: crate::cleanup::CleanupClient::new(http, "http://127.0.0.1:9/v1/chat/completions", "m", "k", String::new()),
         };
         Arc::new(Daemon::new(Config::default(), clients, platform, audio))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reload_waits_until_idle_and_recovers_after_invalid_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut daemon = test_daemon(Some(Box::new(FakeAudio(Arc::default()))));
+        let events = Arc::new(Rec(Mutex::new(Vec::new())));
+        Arc::get_mut(&mut daemon).unwrap().ui = events.clone();
+        let original = daemon.config();
+        std::fs::write(&path, original.to_toml().unwrap()).unwrap();
+        let watcher = daemon.watch_config(path.clone());
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+
+        std::fs::write(&path, "[audio\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        assert_eq!(daemon.config(), original);
+        assert!(events.0.lock().unwrap().iter().any(|e| matches!(e, UiEvent::ConfigError(Some(_)))));
+
+        daemon.apply(Event::Start);
+        let mut edited = original.clone();
+        edited.history.keep = 17;
+        edited.ui.pill_position = crate::config::PillPosition::Bottom;
+        std::fs::write(&path, edited.to_toml().unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        assert_eq!(daemon.config(), original);
+        daemon.apply(Event::Cancel);
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        assert_eq!(daemon.config(), edited);
+        assert!(events.0.lock().unwrap().contains(&UiEvent::ConfigError(None)));
+
+        edited.audio.mic_mode = "invalid".into();
+        std::fs::write(&path, edited.to_toml().unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        assert_eq!(daemon.config().audio.mic_mode, original.audio.mic_mode);
+        assert_eq!(daemon.config().history.keep, 17);
+        watcher.abort();
+    }
+
+    #[tokio::test]
+    async fn reprocess_updates_history_without_pasting_and_delete_clears_last() {
+        struct NeverPaste;
+        impl crate::platform::Paster for NeverPaste {
+            fn paste(&self, _: &str) -> Result<()> {
+                panic!("reprocessing history must not paste");
+            }
+        }
+        let llm = crate::testutil::mock_http(vec![
+            (200, r#"{"choices":[{"finish_reason":"stop","message":{"content":"Updated transcript."}}]}"#.into()),
+            (500, r#"{"error":"cleanup unavailable"}"#.into()),
+        ]).await;
+        let mut cfg = Config::default();
+        cfg.server.asr_url = "http://127.0.0.1:1".into();
+        cfg.server.asr_model = "asr".into();
+        cfg.server.llm_url = llm;
+        cfg.server.llm_model = "cleanup".into();
+        cfg.server.api_key_file.clear();
+        let platform = Platform { paster: Box::new(NeverPaste), feedback: Box::new(crate::platform::LogFeedback), hotkey: None };
+        let dir = tempfile::tempdir().unwrap();
+        let clients = Clients::from_config(&cfg).unwrap();
+        let mut daemon = Daemon::new(cfg, clients, platform, None);
+        *daemon.history.get_mut().unwrap() = History::new(dir.path().join("history.jsonl"), 10);
+        let outcome = Outcome { raw: "updated transcript".into(), final_text: "Original transcript.".into(), ..Outcome::default() };
+        let original = Entry::from_outcome(&outcome);
+        daemon.history().append(&original).unwrap();
+        daemon.inner.get_mut().unwrap().last_entry = Some(original.clone());
+        daemon.inner.get_mut().unwrap().last = Some(outcome);
+        let daemon = Arc::new(daemon);
+        let result = daemon.handle(Request::ReprocessTranscript { entry: original.clone() }).await;
+        assert!(result.ok, "{result:?}");
+        let updated = daemon.history().last().unwrap().unwrap();
+        assert_eq!(updated.final_text, "Updated transcript.");
+        assert_eq!(updated.ts_ms, original.ts_ms);
+        assert!(!daemon.handle(Request::DeleteTranscript { entry: original }).await.ok);
+        assert!(!daemon.handle(Request::ReprocessTranscript { entry: updated.clone() }).await.ok);
+        assert_eq!(daemon.history().last().unwrap(), Some(updated.clone()));
+        assert!(daemon.handle(Request::DeleteTranscript { entry: updated }).await.ok);
+        assert!(daemon.history().last().unwrap().is_none());
+        assert!(daemon.inner.lock().unwrap().last.is_none());
     }
 
     #[tokio::test]

@@ -35,6 +35,13 @@ pub enum UiEvent {
     /// Live input level while Listening, normalized 0.0..=1.0 (perceptual, already smoothed),
     /// emitted at ~30 Hz. Drives the pill's waveform bars.
     Level(f32),
+    Recording { microphone: Option<String>, started: std::time::Instant },
+    HandsFree,
+    TranscriptionRetry,
+    ConfigChanged(Box<crate::config::Config>),
+    ConfigError(Option<String>),
+    HistoryChanged,
+    AudioDeviceChanged,
     /// Something failed; show briefly (pill error flash / menu-bar tooltip).
     Error(String),
 }

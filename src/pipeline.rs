@@ -42,10 +42,14 @@ pub struct Outcome {
 }
 
 pub async fn process(wav: Vec<u8>, cfg: &Config, clients: &Clients) -> Outcome {
+    process_with_retry(wav, cfg, clients, || {}).await
+}
+
+pub(crate) async fn process_with_retry(wav: Vec<u8>, cfg: &Config, clients: &Clients, on_retry: impl FnOnce()) -> Outcome {
     let mut out = Outcome::default();
 
     let t = Instant::now();
-    let raw = clients.asr.transcribe(wav).await;
+    let raw = clients.asr.transcribe_with_retry(wav, on_retry).await;
     out.timings.asr_ms = t.elapsed().as_millis() as u64;
     match raw {
         Ok(r) => out.raw = r,
@@ -60,6 +64,11 @@ pub async fn process(wav: Vec<u8>, cfg: &Config, clients: &Clients) -> Outcome {
         return out;
     }
 
+    clean_transcript(out, clients).await
+}
+
+/// Apply cleanup to existing raw text using the same guard as live dictation.
+pub async fn clean_transcript(mut out: Outcome, clients: &Clients) -> Outcome {
     let t = Instant::now();
     let res = clients.cleanup.clean(&out.raw).await;
     out.timings.cleanup_ms = t.elapsed().as_millis() as u64;

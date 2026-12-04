@@ -7,6 +7,7 @@ use super::app::{ipc_blocking, request_quit};
 use super::on_main;
 use crate::audio::capture::{is_default_choice, list_input_devices, pick_device_name, DeviceInfo};
 use crate::config::{self, Config};
+use crate::history::Entry;
 use crate::ipc::{self, Request};
 use crate::ui::{UiComponent, UiEvent, UiState};
 use objc2::rc::Retained;
@@ -78,6 +79,12 @@ struct Shared {
     mtm: MainThreadMarker,
     item: Retained<NSStatusItem>,
     header: Retained<NSMenuItem>,
+    hotkey_hint: Retained<NSMenuItem>,
+    shortcuts: Retained<NSMenu>,
+    setup: Retained<NSMenuItem>,
+    config_error: Retained<NSMenuItem>,
+    recent: Retained<NSMenu>,
+    history_gen: Cell<u64>,
     toggle: Retained<NSMenuItem>,
     last_error: Retained<NSMenuItem>,
     server: Retained<NSMenuItem>,
@@ -91,9 +98,10 @@ struct Shared {
     _menu: Retained<NSMenu>,
     target: Retained<MenuTarget>,
     state: Cell<UiState>,
-    cfg: Config,
+    cfg: RefCell<Config>,
     bundled: bool,
     last_server_check: Cell<Option<Instant>>,
+    server_gen: Cell<u64>,
 }
 
 thread_local! {
@@ -139,14 +147,50 @@ define_class!(
         #[unsafe(method(copyLast:))]
         fn copy_last(&self, _sender: Option<&AnyObject>) {
             background(|| match last_transcript() {
-                Some(text) => on_main(move || {
-                    let pb = NSPasteboard::generalPasteboard();
-                    pb.clearContents();
-                    // SAFETY: NSPasteboardTypeString is a valid static.
-                    pb.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString });
-                }),
+                Some(text) => on_main(move || copy_text(&text)),
                 None => crate::platform::macos::notify("No transcript yet"),
             });
+        }
+
+        #[unsafe(method(captureShortcut:))]
+        fn capture_shortcut(&self, sender: &NSMenuItem) {
+            let slot = usize::try_from(sender.tag()).ok();
+            on_main(move || with_shared(|s| s.capture_shortcut(slot)));
+        }
+
+        #[unsafe(method(removeShortcut:))]
+        fn remove_shortcut(&self, sender: &NSMenuItem) {
+            if let Ok(slot) = usize::try_from(sender.tag()) {
+                with_shared(|s| s.save_shortcut(Some(slot), None));
+            }
+        }
+
+        #[unsafe(method(copyTranscript:))]
+        fn copy_transcript(&self, sender: &NSMenuItem) {
+            if let Some(entry) = item_data::<Entry>(sender) {
+                copy_text(&entry.final_text);
+            }
+        }
+
+        #[unsafe(method(pasteTranscript:))]
+        fn paste_transcript(&self, sender: &NSMenuItem) {
+            if let Some(entry) = item_data::<Entry>(sender) {
+                menu_request(Request::PasteTranscript { entry }, Duration::from_secs(5));
+            }
+        }
+
+        #[unsafe(method(deleteTranscript:))]
+        fn delete_transcript(&self, sender: &NSMenuItem) {
+            if let Some(entry) = item_data::<Entry>(sender) {
+                menu_request(Request::DeleteTranscript { entry }, Duration::from_secs(5));
+            }
+        }
+
+        #[unsafe(method(reprocessTranscript:))]
+        fn reprocess_transcript(&self, sender: &NSMenuItem) {
+            if let Some(entry) = item_data::<Entry>(sender) {
+                menu_request(Request::ReprocessTranscript { entry }, Duration::from_secs(120));
+            }
         }
 
         #[unsafe(method(openConfig:))]
@@ -211,6 +255,7 @@ define_class!(
                 s.refresh_login();
                 s.maybe_check_server();
                 s.refresh_mic();
+                s.refresh_history();
             });
         }
     }
@@ -254,25 +299,25 @@ impl StatusItem {
         let sep = || menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let header = add("Capcom — Ready", None);
-        add(&hotkey_hint(&cfg.hotkey.push_to_talk, &cfg.hotkey.push_to_talk_alternates), None);
-        if cfg.setup_problem().is_some() {
-            sep();
-            add("Set up Capcom…", Some(sel!(openSetup:)));
-        }
+        let hotkey_hint = add(&hotkey_hint(&cfg.hotkey.push_to_talk, &cfg.hotkey.push_to_talk_alternates), None);
+        let shortcuts = add_submenu(&add("Shortcuts", None), mtm);
+        let setup = add("Set up Capcom…", Some(sel!(openSetup:)));
+        setup.setHidden(cfg.setup_problem().is_none());
+        let config_error = add("", None);
+        config_error.setHidden(true);
         let last_error = add("", None);
         last_error.setHidden(true);
         sep();
         let toggle = add("Start dictation", Some(sel!(toggleDictation:)));
         add("Copy last transcript", Some(sel!(copyLast:)));
+        let history_item = add("Recent Transcripts", None);
+        let recent = add_submenu(&history_item, mtm);
         sep();
         add("Open config file", Some(sel!(openConfig:)));
         add("Open history", Some(sel!(openHistory:)));
         let server = add("Server: checking…", None);
         let mic = add("Microphone: …", None);
-        let mic_menu = NSMenu::new(mtm);
-        mic_menu.setAutoenablesItems(false);
-        mic.setSubmenu(Some(&mic_menu));
-        mic.setEnabled(true); // `add` disables action-less items; a submenu parent must stay enabled
+        let mic_menu = add_submenu(&mic, mtm);
         sep();
         let login = add("Launch at login", Some(sel!(toggleLogin:)));
         if !bundled {
@@ -287,6 +332,12 @@ impl StatusItem {
             mtm,
             item,
             header,
+            hotkey_hint,
+            shortcuts,
+            setup,
+            config_error,
+            recent,
+            history_gen: Cell::new(0),
             toggle,
             last_error,
             server,
@@ -298,15 +349,18 @@ impl StatusItem {
             _menu: menu,
             target,
             state: Cell::new(UiState::Idle),
-            cfg: cfg.clone(),
+            cfg: RefCell::new(cfg.clone()),
             bundled,
             last_server_check: Cell::new(None),
+            server_gen: Cell::new(0),
         });
         SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
         shared.render(UiState::Idle, None);
         shared.refresh_login();
         shared.maybe_check_server();
         shared.refresh_mic();
+        shared.rebuild_shortcuts();
+        shared.show_history(Vec::new());
         Self { shared }
     }
 }
@@ -327,12 +381,135 @@ impl UiComponent for StatusItem {
                 self.shared.last_error.setHidden(false);
                 self.shared.render(self.shared.state.get(), Some(m));
             }
-            UiEvent::Level(_) => {}
+            UiEvent::ConfigChanged(cfg) => self.shared.apply_config(cfg),
+            UiEvent::ConfigError(error) => {
+                self.shared.config_error.setHidden(error.is_none());
+                if let Some(error) = error {
+                    self.shared.config_error.setTitle(&NSString::from_str(&format!("Config reload failed · {}", truncate(error, 80))));
+                    self.shared.config_error.setToolTip(Some(&NSString::from_str(error)));
+                }
+            }
+            UiEvent::HistoryChanged => self.shared.refresh_history(),
+            UiEvent::AudioDeviceChanged => self.shared.refresh_mic(),
+            UiEvent::TranscriptionRetry => self.shared.header.setTitle(ns_string!("Capcom — Retrying transcription")),
+            UiEvent::Recording { .. } | UiEvent::HandsFree | UiEvent::Level(_) => {}
         }
     }
 }
 
 impl Shared {
+    fn apply_config(&self, cfg: &Config) {
+        *self.cfg.borrow_mut() = cfg.clone();
+        self.hotkey_hint.setTitle(&NSString::from_str(&hotkey_hint(&cfg.hotkey.push_to_talk, &cfg.hotkey.push_to_talk_alternates)));
+        self.setup.setHidden(cfg.setup_problem().is_none());
+        self.rebuild_shortcuts();
+        self.refresh_history();
+        self.refresh_mic();
+        self.last_server_check.set(None);
+        self.maybe_check_server();
+    }
+
+    fn menu_item(&self, menu: &NSMenu, title: &str, action: Option<Sel>, tag: isize) -> Retained<NSMenuItem> {
+        // SAFETY: target is retained by Shared; each selector accepts the sending menu item.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(self.mtm), &NSString::from_str(title), action, ns_string!(""))
+        };
+        if action.is_some() {
+            unsafe { item.setTarget(Some(&self.target)) };
+        }
+        item.setEnabled(action.is_some());
+        item.setTag(tag);
+        menu.addItem(&item);
+        item
+    }
+
+    fn rebuild_shortcuts(&self) {
+        self.shortcuts.removeAllItems();
+        let cfg = self.cfg.borrow();
+        self.menu_item(&self.shortcuts, &format!("Primary: {}…", cfg.hotkey.push_to_talk), Some(sel!(captureShortcut:)), 0);
+        for (index, trigger) in cfg.hotkey.push_to_talk_alternates.iter().enumerate() {
+            let tag = index as isize + 1;
+            let alternate = self.menu_item(&self.shortcuts, &format!("Alternate {tag}: {trigger}"), None, tag);
+            let menu = add_submenu(&alternate, self.mtm);
+            self.menu_item(&menu, "Change Shortcut…", Some(sel!(captureShortcut:)), tag);
+            self.menu_item(&menu, "Remove Shortcut", Some(sel!(removeShortcut:)), tag);
+        }
+        self.menu_item(&self.shortcuts, "Add Alternate…", Some(sel!(captureShortcut:)), -1);
+    }
+
+    fn capture_shortcut(&self, slot: Option<usize>) {
+        if self.state.get() != UiState::Idle {
+            crate::platform::macos::notify("Finish dictation before changing shortcuts");
+            return;
+        }
+        let title = match slot {
+            Some(0) => "Set Primary Shortcut",
+            Some(_) => "Change Alternate Shortcut",
+            None => "Add Alternate Shortcut",
+        };
+        let expected = self.cfg.borrow().hotkey.clone();
+        match super::shortcut_capture::capture_shortcut(self.mtm, title) {
+            Ok(Some(trigger)) => menu_request(Request::SaveHotkey { slot, expected, trigger: Some(trigger) }, Duration::from_secs(5)),
+            Ok(None) => {}
+            Err(e) => crate::platform::macos::notify(&e.to_string()),
+        }
+    }
+
+    fn save_shortcut(&self, slot: Option<usize>, trigger: Option<String>) {
+        let expected = self.cfg.borrow().hotkey.clone();
+        menu_request(Request::SaveHotkey { slot, expected, trigger }, Duration::from_secs(5));
+    }
+
+    fn refresh_history(&self) {
+        let gen = self.history_gen.get() + 1;
+        self.history_gen.set(gen);
+        if !self.cfg.borrow().history.enabled {
+            self.show_history(Vec::new());
+            return;
+        }
+        background(move || {
+            let response = ipc_blocking(&ipc::socket_path(), &Request::History { n: 10 }, Duration::from_secs(3));
+            let Some(mut entries) = response.ok().and_then(|r| r.data).and_then(|data| serde_json::from_value::<Vec<Entry>>(data).ok()) else {
+                return;
+            };
+            entries.reverse();
+            on_main(move || with_shared(|s| {
+                if s.history_gen.get() == gen {
+                    s.show_history(entries);
+                }
+            }));
+        });
+    }
+
+    fn show_history(&self, entries: Vec<Entry>) {
+        self.recent.removeAllItems();
+        let cfg = self.cfg.borrow();
+        if entries.is_empty() {
+            let label = if cfg.history.enabled { "No transcripts yet" } else { "History is disabled" };
+            self.menu_item(&self.recent, label, None, 0);
+        }
+        let can_reprocess = cfg.cleanup.enabled && cfg.setup_problem().is_none();
+        for entry in entries {
+            let preview = truncate(&entry.final_text.split_whitespace().collect::<Vec<_>>().join(" "), 52);
+            let row = self.menu_item(&self.recent, &preview, None, 0);
+            let actions = add_submenu(&row, self.mtm);
+            let data = NSString::from_str(&serde_json::to_string(&entry).expect("history entries serialize"));
+            let add = |title, action| {
+                let item = self.menu_item(&actions, title, Some(action), 0);
+                // Each item owns its entry so refreshing the menu cannot retarget a queued click.
+                unsafe { item.setRepresentedObject(Some(&data)) };
+                item
+            };
+            add("Copy", sel!(copyTranscript:));
+            add("Paste Again", sel!(pasteTranscript:));
+            let reprocess = add("Reprocess Cleanup", sel!(reprocessTranscript:));
+            reprocess.setEnabled(can_reprocess && !entry.raw.is_empty());
+            reprocess.setToolTip(Some(ns_string!("Send the original text to the configured cleanup server and update this history entry.")));
+            actions.addItem(&NSMenuItem::separatorItem(self.mtm));
+            add("Delete", sel!(deleteTranscript:));
+        }
+    }
+
     /// Icon, tint, tooltip, header and toggle label for `state` (with an optional error overlay).
     fn render(&self, state: UiState, error: Option<&str>) {
         let (icon, label) = match (error, state) {
@@ -429,11 +606,8 @@ impl Shared {
     fn refresh_mic(&self) {
         let gen = self.mic_gen.get() + 1;
         self.mic_gen.set(gen);
+        let configured = self.cfg.borrow().audio.device.clone();
         background(move || {
-            let configured = Config::load().map(|c| c.audio.device).unwrap_or_else(|e| {
-                tracing::warn!("microphone menu: cannot read config: {e:#}");
-                "default".into()
-            });
             let devices = list_input_devices().unwrap_or_else(|e| {
                 tracing::warn!("microphone menu: cannot list input devices: {e:#}");
                 Vec::new()
@@ -474,22 +648,14 @@ impl Shared {
         }
     }
 
-    /// Save the choice to the config, then tell the daemon (it applies it from the next recording).
+    /// Save the choice to the config watcher, which applies it when idle.
     fn pick_mic(&self, tag: isize) {
         let Some(value) = usize::try_from(tag).ok().and_then(|i| self.mic_values.borrow().get(i).cloned()) else { return };
         self.mic_gen.set(self.mic_gen.get() + 1); // refreshes already in flight predate this pick
         background(move || {
             if let Err(e) = config::save_audio_device(&config::config_path(), &value) {
                 crate::platform::macos::notify(&format!("cannot save microphone: {e:#}"));
-                return;
             }
-            let r = ipc_blocking(&ipc::socket_path(), &Request::SetDevice { name: value }, Duration::from_secs(5));
-            match r {
-                Ok(r) if !r.ok => crate::platform::macos::notify(r.error.as_deref().unwrap_or("cannot switch microphone")),
-                Err(e) => crate::platform::macos::notify(&format!("daemon unreachable: {e}")),
-                Ok(_) => {}
-            }
-            on_main(|| with_shared(|s| s.refresh_mic()));
         });
     }
 
@@ -498,15 +664,22 @@ impl Shared {
             return;
         }
         self.last_server_check.set(Some(Instant::now()));
-        let (asr, llm, key) = (self.cfg.server.asr_url.clone(), self.cfg.server.llm_url.clone(), self.cfg.api_key().ok().flatten());
+        let cfg = self.cfg.borrow().clone();
+        let gen = self.server_gen.get() + 1;
+        self.server_gen.set(gen);
         let bundled = self.bundled;
         background(move || {
-            let mut line = check_server(&asr, &llm, key.as_deref());
+            let key = cfg.api_key().ok().flatten();
+            let mut line = check_server(&cfg.server.asr_url, &cfg.server.llm_url, key.as_deref());
             if bundled && line.contains("unreachable") {
                 // A bundled app needs macOS "Local Network" permission to reach a LAN server.
                 line.push_str(" (Local Network allowed?)");
             }
-            on_main(move || with_shared(|s| s.server.setTitle(&NSString::from_str(&line))));
+            on_main(move || with_shared(|s| {
+                if s.server_gen.get() == gen {
+                    s.server.setTitle(&NSString::from_str(&line));
+                }
+            }));
         });
     }
 }
@@ -565,6 +738,34 @@ fn mic_menu_model(configured: &str, devices: &[DeviceInfo]) -> MicMenuModel {
     MicMenuModel { title: truncate(&title, 60), choices }
 }
 
+fn add_submenu(item: &NSMenuItem, mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    item.setSubmenu(Some(&menu));
+    item.setEnabled(true);
+    menu
+}
+
+fn item_data<T: serde::de::DeserializeOwned>(item: &NSMenuItem) -> Option<T> {
+    let data = item.representedObject()?.downcast::<NSString>().ok()?;
+    serde_json::from_str(&data.to_string()).ok()
+}
+
+fn copy_text(text: &str) {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    // SAFETY: NSPasteboardTypeString is a valid static.
+    pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+}
+
+fn menu_request(request: Request, timeout: Duration) {
+    background(move || match ipc_blocking(&ipc::socket_path(), &request, timeout) {
+        Ok(response) if !response.ok => crate::platform::macos::notify(response.error.as_deref().unwrap_or("Capcom could not complete the action")),
+        Err(e) => crate::platform::macos::notify(&format!("Capcom could not complete the action: {e}")),
+        Ok(_) => {}
+    });
+}
+
 /// Run blocking work off the main thread.
 fn background(f: impl FnOnce() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().name("capcom-menu".into()).spawn(f) {
@@ -585,7 +786,7 @@ fn open_setup_in_terminal() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let script = std::env::temp_dir().join("capcom-setup.command");
     let quoted = exe.display().to_string().replace('\'', "'\\''");
-    let body = format!("#!/bin/sh\nclear\n'{quoted}' setup\necho\necho 'Then: Quit Capcom from the menu bar and open it again.'\n");
+    let body = format!("#!/bin/sh\nclear\n'{quoted}' setup\necho\necho 'Capcom applies the new configuration when idle.'\n");
     std::fs::write(&script, body)?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
     let ok = Command::new("open").arg("-a").arg("Terminal").arg(&script).status()?.success();

@@ -102,7 +102,13 @@ Any OpenAI-compatible server works. These are the built-in presets; `capcom setu
 | Hands-free | **double-tap** right ⌃; tap again to stop | **Super+Ctrl+X** toggles |
 | Cancel | **Esc** | Super+Ctrl+Esc (plain Hyprland binds) |
 
-To change the macOS key, set `[hotkey] push_to_talk` to `"fn"`, `"optright"`, `"cmdright"`, `"F13"` and so on. To use more than one key—for example the MacBook keyboard when mobile and a Voyager key when docked—add `push_to_talk_alternates = ["F13"]`. On Linux, the hotkey is whatever your compositor binds to `capcom start` / `capcom stop`.
+On macOS, open **Capcom → Shortcuts** to capture a primary trigger or add, change, or remove alternates. Press the key or chord, release all keys, then confirm the shortcut. Every trigger supports hold-to-talk and double-tap for hands-free dictation. You can also set `[hotkey] push_to_talk` and `push_to_talk_alternates` directly. On Linux, the hotkey is whatever your compositor binds to `capcom start` / `capcom stop`.
+
+The macOS pill shows elapsed recording time, the active input, and when hands-free is latched. It also shows when a transcription connection is being retried. Capcom handles one dictation at a time.
+
+Use **Capcom → Recent Transcripts** for the last ten saved entries. Open a transcript's submenu to copy it, paste it into the focused app, rerun cleanup, or delete it from Capcom history. **Reprocess Cleanup** sends the saved raw text to your configured cleanup endpoint and updates the entry after a successful response. It leaves the clipboard and currently focused app alone.
+
+The **Microphone** submenu selects a specific input or follows the system default. Capcom notifies you when the selected input changes, disappears, or returns. A recording already underway keeps its open stream for as long as the device remains available.
 
 ## Linux / Omarchy
 
@@ -120,7 +126,7 @@ To build from source instead, run `packaging/linux/install.sh` in a checkout.
 
 ## Config
 
-`capcom setup` writes `~/.config/capcom/config.toml`. You rarely need to edit it by hand.
+`capcom setup` writes `~/.config/capcom/config.toml`. The running daemon checks for changes and applies valid settings when idle, typically within a second. It also picks up changes to the configured API-key and cleanup-prompt files. If a reload fails, Capcom keeps the previous settings and shows the reason in the macOS menu or daemon log. Save a corrected file to clear the error.
 
 ```toml
 [server]

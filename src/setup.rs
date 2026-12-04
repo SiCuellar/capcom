@@ -303,14 +303,14 @@ pub fn apply(ans: &Answers, base: &Config) -> Result<Config> {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).context("removing the key file"),
             _ => {}
         },
-        Some(k) => config::write_private(&key_path, &format!("{k}\n"))?,
+        Some(k) => config::write_private_atomic(&key_path, &format!("{k}\n"))?,
         None => {}
     }
-    config::write_private(&config::config_path(), &cfg.to_toml()?)?;
     let prompt = config::expand_tilde(&cfg.cleanup.prompt_file);
     if !prompt.exists() {
-        config::write_private(&prompt, DEFAULT_CLEANUP_PROMPT)?;
+        config::write_private_atomic(&prompt, DEFAULT_CLEANUP_PROMPT)?;
     }
+    config::write_private_atomic(&config::config_path(), &cfg.to_toml()?)?;
     Ok(cfg)
 }
 
@@ -374,10 +374,10 @@ pub async fn run(mut a: SetupArgs) -> Result<bool> {
         println!("\nHouston, we have a problem: config saved, but a check failed. Fix it and run `capcom doctor`.");
     }
     if cfg!(target_os = "macos") {
-        println!("Next: open Capcom.app (or Quit + reopen it to load the new config), grant Microphone,");
-        println!("      Accessibility and Input Monitoring, then hold right ⌃ and talk.");
+        println!("Next: open Capcom.app if needed and grant Microphone, Accessibility and Input Monitoring.");
+        println!("      A running Capcom applies the new settings when idle.");
     } else {
-        println!("Next: `systemctl --user restart capcom` and use your dictation keybind (see README).");
+        println!("Next: make sure the Capcom service is running and use your dictation keybind (see README).");
     }
     Ok(ok)
 }

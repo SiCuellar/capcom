@@ -56,6 +56,10 @@ impl Classifier {
         Self { triggers, cancel, active_trigger: None }
     }
 
+    pub fn clear(&mut self) {
+        self.active_trigger = None;
+    }
+
     /// Is a modifier-only trigger satisfied by `mods`? Modifier groups the trigger does not
     /// mention are ignored, so holding Shift while holding Fn does not end the dictation.
     fn modifier_trigger_active(trigger: &Hotkey, mods: Modifiers) -> bool {
@@ -189,7 +193,7 @@ impl Machine {
             }
             (TapPending { .. }, Input::TriggerDown) => {
                 self.phase = Latched;
-                None
+                Some(E::HandsFree)
             }
             (Latched, Input::TriggerDown) => {
                 self.phase = WaitRelease;
@@ -247,7 +251,7 @@ mod tests {
         assert_eq!(m.step(t, Input::TriggerDown), Some(E::Start));
         assert_eq!(m.step(ms(t, 100), Input::TriggerUp), None);
         assert!(m.is_active());
-        assert_eq!(m.step(ms(t, 300), Input::TriggerDown), None); // latched
+        assert_eq!(m.step(ms(t, 300), Input::TriggerDown), Some(E::HandsFree));
         assert_eq!(m.step(ms(t, 380), Input::TriggerUp), None);
         assert_eq!(m.phase, Phase::Latched);
         // much later: tap to stop

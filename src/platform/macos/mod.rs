@@ -15,6 +15,7 @@ use crate::platform::Platform;
 
 pub use feedback::{notify, MacFeedback};
 pub use hotkey::MacHotkey;
+pub(crate) use hotkey::save_hotkey;
 pub use paste::MacPaster;
 
 pub fn new(hotkey: &HotkeyConfig) -> Platform {

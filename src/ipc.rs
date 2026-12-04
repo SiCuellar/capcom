@@ -20,6 +20,11 @@ pub enum Request {
     Cancel,
     Status,
     PasteLast,
+    PasteTranscript { entry: crate::history::Entry },
+    DeleteTranscript { entry: crate::history::Entry },
+    ReprocessTranscript { entry: crate::history::Entry },
+    #[cfg(target_os = "macos")]
+    SaveHotkey { slot: Option<usize>, expected: crate::config::HotkeyConfig, trigger: Option<String> },
     History {
         #[serde(default = "default_n")]
         n: usize,

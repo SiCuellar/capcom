@@ -76,10 +76,7 @@ On macOS, `doctor` also reports Microphone, Accessibility and Input Monitoring *
 3. Quit Capcom from the menu bar and open it again.
 4. Hold right ⌃ to talk.
 
-The daemon reads its config only at startup, so restart it after setup:
-
-- macOS: quit from the menu bar, then `open /Applications/Capcom.app`.
-- Linux: `systemctl --user restart capcom`.
+The running daemon reloads valid config changes when idle. If a reload is rejected, check the Capcom menu or daemon log and fix the saved config.
 
 ### Rules
 
