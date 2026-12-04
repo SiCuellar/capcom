@@ -342,13 +342,10 @@ fn read_focus(app_el: &Cf, screens: &[ScreenGeom], t0: Instant, notes: &mut Vec<
         Ok(r) => notes.push(format!("field rejected {}", fmt_rect(&r))),
         Err(e) => notes.push(format!("field: AXError {e}")),
     }
-    let Some(rng) = copy_attr(&el, "AXSelectedTextRange").ok().and_then(|v| ax_value::<CFRange>(&v, AX_VALUE_CFRANGE))
-    else {
-        return Ok(f);
-    };
-    f.selection = Some((rng.location, rng.length));
+    let range = copy_attr(&el, "AXSelectedTextRange").ok().and_then(|v| ax_value::<CFRange>(&v, AX_VALUE_CFRANGE));
+    f.selection = range.map(|r| (r.location, r.length));
     // Insertion point (with a selection: its end, where the user's eye is).
-    let loc = (rng.location + rng.length.max(0)).max(0);
+    let loc = range.filter(|r| r.location >= 0).map(|r| r.location.saturating_add(r.length.max(0)));
     let mut accept = |r: Rect, how: &'static str, notes: &mut Vec<String>| {
         if valid_caret_ax(r, screens) {
             f.caret = Some((r, how));
@@ -360,20 +357,23 @@ fn read_focus(app_el: &Cf, screens: &[ScreenGeom], t0: Instant, notes: &mut Vec<
     };
     // Character boxes are reliable everywhere; zero-length ranges are not (AppKit's NSTextView
     // reports them one line too high), so they are the last resort.
-    if t0.elapsed() < BUDGET {
-        if let Some(r) = bounds_for(&el, loc, 1) {
-            if accept(caret_from_char_after(r), "char-after", notes) {
-                return Ok(f);
+    let mut len0 = None;
+    if let Some(loc) = loc {
+        if t0.elapsed() < BUDGET {
+            if let Some(r) = bounds_for(&el, loc, 1) {
+                if accept(caret_from_char_after(r), "char-after", notes) {
+                    return Ok(f);
+                }
             }
         }
-    }
-    let len0 = if t0.elapsed() < BUDGET { bounds_for(&el, loc, 0) } else { None };
-    if loc > 0 && t0.elapsed() < BUDGET {
-        if let Some(r) = bounds_for(&el, loc - 1, 1) {
-            let newline = string_for(&el, loc - 1, 1).is_some_and(|c| c == "\n" || c == "\r" || c == "\u{2028}");
-            let how = if newline { "char-before-newline" } else { "char-before" };
-            if accept(caret_from_char_before(r, newline, len0), how, notes) {
-                return Ok(f);
+        len0 = if t0.elapsed() < BUDGET { bounds_for(&el, loc, 0) } else { None };
+        if loc > 0 && t0.elapsed() < BUDGET {
+            if let Some(r) = bounds_for(&el, loc - 1, 1) {
+                let newline = string_for(&el, loc - 1, 1).is_some_and(|c| c == "\n" || c == "\r" || c == "\u{2028}");
+                let how = if newline { "char-before-newline" } else { "char-before" };
+                if accept(caret_from_char_before(r, newline, len0), how, notes) {
+                    return Ok(f);
+                }
             }
         }
     }
@@ -532,6 +532,17 @@ fn lookup(screens: &[ScreenGeom], target: Option<i32>, t0: Instant, mut rep: Anc
     rep.anchor = choose(&rep);
     rep.elapsed = t0.elapsed();
     rep
+}
+
+impl AnchorReport {
+    pub fn adaptive_anchor(&self) -> Option<Anchor> {
+        let caret = self.caret.map(|(rect, _)| rect);
+        let editable = self.role.as_deref().is_some_and(|r| EDITABLE_ROLES.contains(&r));
+        match self.field {
+            Some(field) if editable || caret.is_some() => Some(Anchor::AdaptiveField { field, caret, window: self.window }),
+            _ => self.anchor,
+        }
+    }
 }
 
 /// Caret, else the focused element (if editable, or if it fills most of its window), else the

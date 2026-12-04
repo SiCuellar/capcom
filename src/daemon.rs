@@ -190,6 +190,13 @@ impl Daemon {
                     Err(e) => Response::err(e.to_string()),
                 }
             }
+            #[cfg(target_os = "macos")]
+            Request::EditPill { edit } => {
+                match crate::config::save_pill_edit(&crate::config::config_path(), edit) {
+                    Ok(()) => Response::ok(self.state()),
+                    Err(e) => Response::err(format!("cannot save pill settings: {e:#}")),
+                }
+            }
             Request::DebugTranscribe { path } => self.cmd_debug_transcribe(path).await,
         }
     }

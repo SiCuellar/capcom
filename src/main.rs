@@ -78,10 +78,13 @@ enum Cmd {
         /// Listening duration in seconds (default: 4 synthetic, 8 mic).
         #[arg(long)]
         seconds: Option<f64>,
-        /// Pill position: `caret` (anchor to the focused text field) or `bottom`.
+        /// Pill position: adaptive, caret, or bottom.
         /// Default: `[ui] pill_position` from the config.
         #[arg(long)]
         position: Option<config::PillPosition>,
+        /// Read demo settings from this TOML file.
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
     },
     /// macOS debug: after a delay, print where the pill would anchor (frontmost app, strategy
     /// caret/field/window/screen, raw AX rects, final pill rect, lookup time).
@@ -93,7 +96,7 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         count: u32,
         /// Probe as if `pill_position` were this.
-        #[arg(long, default_value = "caret")]
+        #[arg(long, default_value = "adaptive")]
         position: config::PillPosition,
         /// Probe this app (pid) instead of the focused one; works on background apps.
         #[arg(long)]
@@ -218,7 +221,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(())
             }
         },
-        Cmd::PillDemo { mic, synthetic: _, seconds, position } => pill_demo(mic, seconds, position),
+        Cmd::PillDemo { mic, synthetic: _, seconds, position, config } => pill_demo(mic, seconds, position, config.as_deref()),
         Cmd::AnchorProbe { delay, count, position, pid } => anchor_probe(delay, count, position, pid),
         Cmd::Doctor => {
             if !capcom::doctor::run(&Config::load()?).await {
@@ -306,15 +309,18 @@ async fn transcribe(file: PathBuf, no_cleanup: bool, json: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn pill_demo(mic: bool, seconds: Option<f64>, position: Option<config::PillPosition>) -> Result<()> {
+fn pill_demo(mic: bool, seconds: Option<f64>, position: Option<config::PillPosition>, path: Option<&std::path::Path>) -> Result<()> {
     use capcom::platform::macos::ui::pill::demo::{self, DemoMode};
-    let cfg = Config::load().unwrap_or_default();
-    let position = position.unwrap_or(cfg.ui.pill_position);
-    demo::run(if mic { DemoMode::Mic } else { DemoMode::Synthetic }, seconds, &cfg.audio, position)
+    let mut cfg = match path {
+        Some(path) => Config::from_toml(&std::fs::read_to_string(path)?)?,
+        None => Config::load().unwrap_or_default(),
+    };
+    cfg.ui.pill_position = position.unwrap_or(cfg.ui.pill_position);
+    demo::run(if mic { DemoMode::Mic } else { DemoMode::Synthetic }, seconds, &cfg.audio, cfg.ui)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn pill_demo(_mic: bool, _seconds: Option<f64>, _position: Option<config::PillPosition>) -> Result<()> {
+fn pill_demo(_mic: bool, _seconds: Option<f64>, _position: Option<config::PillPosition>, _path: Option<&std::path::Path>) -> Result<()> {
     // TODO(linux): gtk4-layer-shell pill (see research/linux-wayland.md)
     bail!("pill-demo is macOS-only for now")
 }
