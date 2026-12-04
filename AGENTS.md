@@ -71,10 +71,10 @@ capcom config show   # effective config, key redacted. Never cat the api_key fil
 
 On macOS, `doctor` also reports Microphone, Accessibility and Input Monitoring **for the binary that runs it**. Grants belong to `/Applications/Capcom.app`, so a terminal run may show FAIL even when the app is fine. Agents cannot grant these permissions. Tell the user:
 
-1. Open Capcom.app.
-2. Grant Microphone, Accessibility and Input Monitoring, plus Local Network if the server is on the LAN (System Settings → Privacy & Security).
-3. Quit Capcom from the menu bar and open it again.
-4. Hold right ⌃ to talk.
+1. Open Capcom.app. Allow Microphone and, if the server is on the LAN, Local Network.
+2. Open **Capcom → Keyboard Permissions**. Request each missing permission and enable Capcom in its **Privacy & Security** pane. Use the corresponding Settings shortcut if no prompt appears.
+3. Reopen the menu to check the running app. Accept **Quit & Reopen** if macOS asks, or quit and reopen once if the running app still reports a permission unavailable after approval.
+4. When the listener is running, hold right ⌃ to talk.
 
 The running daemon reloads valid config changes when idle. If a reload is rejected, check the Capcom menu or daemon log and fix the saved config.
 

@@ -5,6 +5,7 @@
 
 use super::app::{ipc_blocking, request_quit};
 use super::on_main;
+use crate::platform::macos::{doctor, hotkey, secure};
 use crate::audio::capture::{is_default_choice, list_input_devices, pick_device_name, DeviceInfo};
 use crate::config::{self, Config};
 use crate::history::Entry;
@@ -80,6 +81,8 @@ struct Shared {
     item: Retained<NSStatusItem>,
     header: Retained<NSMenuItem>,
     hotkey_hint: Retained<NSMenuItem>,
+    keyboard_permissions: Retained<NSMenuItem>,
+    keyboard_menu: Retained<NSMenu>,
     shortcuts: Retained<NSMenu>,
     setup: Retained<NSMenuItem>,
     config_error: Retained<NSMenuItem>,
@@ -149,6 +152,25 @@ define_class!(
             background(|| match last_transcript() {
                 Some(text) => on_main(move || copy_text(&text)),
                 None => crate::platform::macos::notify("No transcript yet"),
+            });
+        }
+
+        #[unsafe(method(requestKeyboardPermission:))]
+        fn request_keyboard_permission(&self, sender: &NSMenuItem) {
+            match sender.tag() {
+                0 if !secure::accessibility_trusted() => secure::request_accessibility(self.mtm()),
+                1 if !secure::input_monitoring_granted() => secure::request_input_monitoring(self.mtm()),
+                _ => {}
+            }
+        }
+
+        #[unsafe(method(openKeyboardPermissionSettings:))]
+        fn open_keyboard_permission_settings(&self, sender: &NSMenuItem) {
+            let url = if sender.tag() == 0 { doctor::URL_ACCESSIBILITY } else { doctor::URL_INPUT_MONITORING };
+            background(move || {
+                if !Command::new("open").arg(url).status().is_ok_and(|status| status.success()) {
+                    crate::platform::macos::notify("Open System Settings → Privacy & Security to review keyboard permissions.");
+                }
             });
         }
 
@@ -252,6 +274,7 @@ define_class!(
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, _menu: &NSMenu) {
             with_shared(|s| {
+                s.refresh_keyboard_permissions();
                 s.refresh_login();
                 s.maybe_check_server();
                 s.refresh_mic();
@@ -300,6 +323,8 @@ impl StatusItem {
 
         let header = add("Capcom — Ready", None);
         let hotkey_hint = add(&hotkey_hint(&cfg.hotkey.push_to_talk, &cfg.hotkey.push_to_talk_alternates), None);
+        let keyboard_permissions = add("Keyboard Permissions", None);
+        let keyboard_menu = add_submenu(&keyboard_permissions, mtm);
         let shortcuts = add_submenu(&add("Shortcuts", None), mtm);
         let setup = add("Set up Capcom…", Some(sel!(openSetup:)));
         setup.setHidden(cfg.setup_problem().is_none());
@@ -333,6 +358,8 @@ impl StatusItem {
             item,
             header,
             hotkey_hint,
+            keyboard_permissions,
+            keyboard_menu,
             shortcuts,
             setup,
             config_error,
@@ -356,6 +383,7 @@ impl StatusItem {
         });
         SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
         shared.render(UiState::Idle, None);
+        shared.refresh_keyboard_permissions();
         shared.refresh_login();
         shared.maybe_check_server();
         shared.refresh_mic();
@@ -421,6 +449,37 @@ impl Shared {
         item.setTag(tag);
         menu.addItem(&item);
         item
+    }
+
+    fn refresh_keyboard_permissions(&self) {
+        let menu = &self.keyboard_menu;
+        let accessibility = secure::accessibility_trusted();
+        let monitoring = secure::input_monitoring_granted();
+        let state = keyboard_state(
+            std::env::var_os("CAPCOM_NO_HOTKEY").is_some(),
+            accessibility,
+            monitoring,
+            hotkey::is_listening(),
+            secure::secure_input_enabled(),
+        );
+        self.hotkey_hint.setHidden(state != KeyboardState::Listening);
+        self.keyboard_permissions.setTitle(&NSString::from_str(state.title()));
+        menu.removeAllItems();
+        self.menu_item(menu, state.detail(), None, 0);
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        for (tag, name, granted) in [(0, "Accessibility", accessibility), (1, "Input Monitoring", monitoring)] {
+            let status = if granted { "granted" } else { "unavailable to Capcom" };
+            self.menu_item(menu, &format!("{name} — {status}"), None, tag);
+            if !granted {
+                self.menu_item(menu, &format!("Request {name}…"), Some(sel!(requestKeyboardPermission:)), tag);
+            }
+            self.menu_item(menu, &format!("Open {name} Settings…"), Some(sel!(openKeyboardPermissionSettings:)), tag);
+        }
+        if !accessibility || !monitoring {
+            menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+            self.menu_item(menu, "If no prompt appears, use Settings above", None, 0);
+            self.menu_item(menu, "If already enabled, quit and reopen Capcom once", None, 0);
+        }
     }
 
     fn rebuild_shortcuts(&self) {
@@ -738,6 +797,54 @@ fn mic_menu_model(configured: &str, devices: &[DeviceInfo]) -> MicMenuModel {
     MicMenuModel { title: truncate(&title, 60), choices }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum KeyboardState {
+    Disabled,
+    WaitingForAccessibility,
+    WaitingForInputMonitoring,
+    Starting,
+    SecureInput,
+    Listening,
+}
+
+fn keyboard_state(disabled: bool, accessibility: bool, monitoring: bool, listening: bool, secure_input: bool) -> KeyboardState {
+    if disabled {
+        KeyboardState::Disabled
+    } else if !accessibility {
+        KeyboardState::WaitingForAccessibility
+    } else if !listening && !monitoring {
+        KeyboardState::WaitingForInputMonitoring
+    } else if !listening {
+        KeyboardState::Starting
+    } else if secure_input {
+        KeyboardState::SecureInput
+    } else {
+        KeyboardState::Listening
+    }
+}
+
+impl KeyboardState {
+    fn title(&self) -> &str {
+        match self {
+            Self::WaitingForAccessibility | Self::WaitingForInputMonitoring => "Keyboard Permissions — action needed",
+            Self::Starting => "Keyboard Permissions — listener inactive",
+            Self::SecureInput => "Keyboard Permissions — Secure Input on",
+            Self::Disabled | Self::Listening => "Keyboard Permissions",
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Self::Disabled => "Hotkeys disabled by CAPCOM_NO_HOTKEY",
+            Self::WaitingForAccessibility => "Hotkeys are waiting for Accessibility",
+            Self::WaitingForInputMonitoring => "Listener inactive. Try granting Input Monitoring",
+            Self::Starting => "Listener inactive. Capcom will retry automatically",
+            Self::SecureInput => "Close password fields or turn off Secure Keyboard Entry",
+            Self::Listening => "Hotkey listener running",
+        }
+    }
+}
+
 fn add_submenu(item: &NSMenuItem, mtm: MainThreadMarker) -> Retained<NSMenu> {
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
@@ -901,6 +1008,19 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_status_distinguishes_permissions_from_listener_startup() {
+        use KeyboardState::*;
+        assert_eq!(keyboard_state(false, false, false, false, false), WaitingForAccessibility);
+        assert_eq!(keyboard_state(false, false, true, false, false), WaitingForAccessibility);
+        assert_eq!(keyboard_state(false, true, false, false, false), WaitingForInputMonitoring);
+        assert_eq!(keyboard_state(false, true, true, false, false), Starting);
+        assert_eq!(keyboard_state(false, true, true, true, false), Listening);
+        assert_eq!(keyboard_state(false, true, false, true, false), Listening);
+        assert_eq!(keyboard_state(false, true, true, true, true), SecureInput);
+        assert_eq!(keyboard_state(true, true, true, false, false), Disabled);
+    }
 
     #[test]
     fn orbit_glyphs_decode_at_both_scales() {

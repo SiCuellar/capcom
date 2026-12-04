@@ -48,7 +48,9 @@ sudo ln -sf /Applications/Capcom.app/Contents/MacOS/capcom /usr/local/bin/capcom
 capcom setup
 ```
 
-Pick a preset and press Enter a few times; the wizard finishes with a live test. Then quit and reopen Capcom, and grant **Microphone**, **Accessibility** and **Input Monitoring** when macOS asks. Hold **right ⌃** and talk. 🚀
+Pick a preset and press Enter a few times. The wizard finishes with a live test and Capcom applies the configuration when idle. Grant **Microphone** when macOS asks.
+
+**4. Enable keyboard permissions.** Open **Capcom → Keyboard Permissions** and choose **Request Accessibility…** and **Request Input Monitoring…** one at a time if available. Approve Capcom in the corresponding **Privacy & Security** pane. If macOS skips a prompt, use the matching **Open … Settings** menu item. Reopen the Capcom menu to check what the running process can use. Once it says the hotkey listener is running, hold **right ⌃** and talk.
 
 Scripting it? One line does the same:
 
@@ -170,14 +172,18 @@ Handy commands:
 
 | Symptom | Fix |
 |---|---|
-| Nothing happens when you press ⌃ | Grant **Input Monitoring** and **Accessibility** to Capcom.app (System Settings → Privacy & Security), then **quit and reopen** Capcom. |
+| Nothing happens when you press ⌃ | Check **Capcom → Keyboard Permissions** and follow the steps below. |
 | Text isn't pasted | Check Accessibility. Or **Secure Input** is on (a password field, or Terminal's *Secure Keyboard Entry*); the text is still on your clipboard. |
 | Empty transcripts | Grant **Microphone**, and check `capcom devices`. |
 | Menu says "Server: unreachable" | Allow **Local Network** for Capcom (System Settings → Privacy & Security), then check the URL with `capcom doctor`. |
 | 401 / "bad API key" | Set the key with `capcom setup --api-key …`. If the server takes no key, remove it with `--api-key ""`. |
 | 400 "unknown model" | The model ID must exactly match what the server lists at `GET /v1/models`. |
-| Permissions gone after an update | Unsigned builds get a new identity each release. Remove Capcom from the permission lists and add it again. |
+| Permissions gone after an update | Ad-hoc signed builds can change identity across updates. In the affected privacy pane, remove the old entry and add the current Capcom.app. |
 | Fn opens the emoji picker | System Settings → Keyboard → *Press 🌐 key to* → **Do Nothing**. |
+
+If a permission is missing, request it from **Keyboard Permissions**. If Capcom is absent from the corresponding System Settings pane, use **+** to add `/Applications/Capcom.app`. Capcom retries the listener automatically and refreshes it when the running process sees a new Input Monitoring grant. If macOS offers **Quit & Reopen**, accept it. If Settings shows an enabled toggle but the Capcom menu still shows the permission as unavailable, quit and reopen the installed app once. If it still reports unavailable, check for duplicate Capcom bundles or a stale entry and add the exact app you intend to run. If a Settings shortcut fails to reach its pane, navigate there manually under **Privacy & Security**.
+
+The two permission rows show separate macOS checks for the running process. The listener uses an active event tap, which can already run on some macOS versions when Accessibility is granted and the separate Input Monitoring check still reports unavailable. If the listener is running but the hotkey still fails, check for Secure Input in the same menu. Use the menu to verify Finder-launched Capcom, since a terminal-launched `capcom doctor` can be attributed to a different process identity.
 
 Logs: `~/Library/Logs/Capcom.log` on macOS, `journalctl --user -u capcom` on Linux.
 
