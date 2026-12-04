@@ -54,8 +54,12 @@ pub fn run() -> bool {
     let tag = |ok: bool| if ok { " ok " } else { "FAIL" };
     println!("[{}] Accessibility (paste + hotkey): {}", tag(ax), if ax { "trusted" } else { "NOT trusted" });
     println!("       {URL_ACCESSIBILITY}");
-    println!("[{}] Input Monitoring (hotkey): {}", tag(im), if im { "granted" } else { "NOT granted" });
+    println!("[{}] Input Monitoring (listen-event access): {}", tag(im), if im { "granted" } else { "NOT granted" });
     println!("       {URL_INPUT_MONITORING}");
+    if !ax || !im {
+        println!("[info] For Finder-launched Capcom, check Capcom → Keyboard Permissions and request missing access there.");
+        println!("[info] If Settings shows access enabled but the running app still reports it unavailable, quit and reopen Capcom once.");
+    }
     let mic_ok = mic.starts_with("authorized") || mic.starts_with("not determined");
     println!("[{}] Microphone: {mic}", tag(mic_ok));
     println!("       {URL_MICROPHONE}");

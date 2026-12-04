@@ -1,6 +1,7 @@
 //! Global hotkey via `handy-keys` (CGEventTap). See `hotkey_logic` for the state machine.
 
 use super::hotkey_logic::{Classifier, Machine, Phase, Timing};
+use super::secure;
 use crate::config::{self, Config, HotkeyConfig};
 use crate::platform::{Hotkey, HotkeyEvent};
 use anyhow::{anyhow, bail, Context, Result};
@@ -110,14 +111,18 @@ impl Drop for CaptureGuard {
     }
 }
 
+pub(super) fn is_listening() -> bool {
+    LISTENING.load(Ordering::Acquire)
+}
+
 pub(super) fn capture() -> Result<(CaptureGuard, mpsc::Receiver<String>)> {
-    anyhow::ensure!(
-        LISTENING.load(Ordering::Acquire),
-        "Enable Accessibility and Input Monitoring for Capcom, then reopen the app to capture shortcuts"
-    );
-    let (tx, rx) = mpsc::sync_channel(1);
     let mut capture = CAPTURE.lock().unwrap();
+    anyhow::ensure!(
+        is_listening(),
+        "The hotkey listener is inactive. Check Keyboard Permissions in the Capcom menu."
+    );
     anyhow::ensure!(capture.is_none(), "a shortcut capture is already open");
+    let (tx, rx) = mpsc::sync_channel(1);
     let active = Arc::new(AtomicBool::new(false));
     *capture = Some(Capture {
         result: tx,
@@ -168,12 +173,37 @@ impl Drop for Listening {
 
 impl Hotkey for MacHotkey {
     fn run(&mut self, tx: UnboundedSender<HotkeyEvent>, read_config: &dyn Fn() -> Option<HotkeyConfig>) -> Result<()> {
-        if !handy_keys::check_accessibility() {
-            bail!("Accessibility permission not granted; enable Accessibility and Input Monitoring for Capcom");
+        let mut last_error = None;
+        while !tx.is_closed() {
+            let Some(cfg) = read_config() else { break };
+            self.cfg = cfg;
+            match self.listen(&tx, read_config) {
+                Ok(()) => last_error = None,
+                Err(error) => {
+                    let message = error.to_string();
+                    if last_error.as_deref() != Some(message.as_str()) {
+                        tracing::warn!("hotkey listener waiting to retry: {message}");
+                        last_error = Some(message);
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
         }
+        Ok(())
+    }
+}
+
+impl MacHotkey {
+    fn listen(&mut self, tx: &UnboundedSender<HotkeyEvent>, read_config: &dyn Fn() -> Option<HotkeyConfig>) -> Result<()> {
+        // handy-keys requires AX trust for its active (blocking) tap. The separate Input
+        // Monitoring preflight does not determine whether this kind of tap can start.
+        if !secure::accessibility_trusted() {
+            bail!("Accessibility is awaiting approval for this process");
+        }
+        let monitoring_at_start = secure::input_monitoring_granted();
         let blocked = Arc::new(Mutex::new(HashSet::new()));
         let listener = KeyboardListener::new_with_blocking(blocked.clone())
-            .map_err(|e| anyhow!("cannot create the keyboard event tap: {e} (needs Accessibility + Input Monitoring)"))?;
+            .map_err(|e| anyhow!("cannot create the keyboard event tap: {e}"))?;
         let (triggers, mut cancel) = Self::parse(&self.cfg).unwrap_or_else(|e| {
             tracing::warn!("invalid shortcuts: {e}; using defaults");
             Self::parse(&HotkeyConfig::default()).expect("default hotkeys parse")
@@ -183,8 +213,31 @@ impl Hotkey for MacHotkey {
         let mut cancel_blocked = false;
         let _listening = Listening;
         LISTENING.store(true, Ordering::Release);
+        tracing::info!("hotkey listener started");
+        let mut next_permission_check = Instant::now() + Duration::from_secs(5);
 
-        loop {
+        while !tx.is_closed() {
+            let now = Instant::now();
+            if now >= next_permission_check {
+                next_permission_check = now + Duration::from_secs(5);
+                if !secure::accessibility_trusted() {
+                    if machine.is_active() {
+                        let _ = tx.send(HotkeyEvent::Cancel);
+                    }
+                    bail!("Accessibility is awaiting approval for this process");
+                }
+                // Rebuild a tap created before the new grant, once dictation and shortcut
+                // capture are idle. An operating system that caches the grant until relaunch
+                // will keep reporting false here.
+                if !monitoring_at_start && machine.phase == Phase::Idle && secure::input_monitoring_granted() {
+                    let capture = CAPTURE.lock().unwrap();
+                    if capture.is_none() {
+                        LISTENING.store(false, Ordering::Release);
+                        tracing::info!("Input Monitoring became available; restarting hotkey listener");
+                        return Ok(());
+                    }
+                }
+            }
             let Some(cfg) = read_config() else { return Ok(()) };
             if machine.phase == Phase::Idle && cfg != self.cfg {
                 if let Ok((triggers, next_cancel)) = Self::parse(&cfg) {
@@ -200,7 +253,12 @@ impl Hotkey for MacHotkey {
             let event = match listener.recv_timeout(timeout) {
                 Ok(event) => Some(event),
                 Err(HkError::Timeout) => None,
-                Err(e) => return Err(anyhow!("keyboard listener stopped: {e}")),
+                Err(e) => {
+                    if machine.is_active() {
+                        let _ = tx.send(HotkeyEvent::Cancel);
+                    }
+                    return Err(anyhow!("keyboard listener stopped: {e}"));
+                }
             };
             let mut capture = CAPTURE.lock().unwrap();
             let out = if let Some(capture) = capture.as_mut() {
@@ -238,6 +296,7 @@ impl Hotkey for MacHotkey {
                 }
             }
         }
+        Ok(())
     }
 }
 
