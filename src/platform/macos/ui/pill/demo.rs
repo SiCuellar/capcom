@@ -115,10 +115,7 @@ impl Driver {
             self.send(UiEvent::Error("demo: ASR endpoint unreachable".into()));
             self.step = 4;
         }
-        if self.step == 4 && t >= l + 4.0 {
-            return false;
-        }
-        true
+        !(self.step == 4 && t >= l + 4.0)
     }
 }
 

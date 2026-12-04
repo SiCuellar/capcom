@@ -39,9 +39,9 @@ pub enum Input {
 
 /// Turns raw `KeyEvent`s into `Input`s, tracking whether the trigger is currently held.
 pub struct Classifier {
-    trigger: Hotkey,
+    triggers: Vec<Hotkey>,
     cancel: Hotkey,
-    trigger_down: bool,
+    active_trigger: Option<usize>,
 }
 
 const GROUPS: [Modifiers; 5] = [Modifiers::CMD, Modifiers::SHIFT, Modifiers::CTRL, Modifiers::OPT, Modifiers::FN];
@@ -51,66 +51,64 @@ fn is_mouse(k: Key) -> bool {
 }
 
 impl Classifier {
-    pub fn new(trigger: Hotkey, cancel: Hotkey) -> Self {
-        Self { trigger, cancel, trigger_down: false }
+    pub fn new(triggers: Vec<Hotkey>, cancel: Hotkey) -> Self {
+        debug_assert!(!triggers.is_empty());
+        Self { triggers, cancel, active_trigger: None }
     }
 
     /// Is a modifier-only trigger satisfied by `mods`? Modifier groups the trigger does not
     /// mention are ignored, so holding Shift while holding Fn does not end the dictation.
-    fn modifier_trigger_active(&self, mods: Modifiers) -> bool {
+    fn modifier_trigger_active(trigger: &Hotkey, mods: Modifiers) -> bool {
         let mut masked = mods;
         for g in GROUPS {
-            if !self.trigger.modifiers.intersects(g) {
+            if !trigger.modifiers.intersects(g) {
                 masked.remove(g);
             }
         }
-        self.trigger.modifiers.matches(masked)
+        trigger.modifiers.matches(masked)
     }
 
     pub fn classify(&mut self, ev: &KeyEvent) -> Option<Input> {
-        match (self.trigger.key, ev.key) {
-            // Modifier-only trigger (e.g. Fn): only flagsChanged events carry the state.
-            (None, None) if ev.changed_modifier.is_some() => {
-                let active = self.modifier_trigger_active(ev.modifiers);
-                if active == self.trigger_down {
-                    return None;
-                }
-                self.trigger_down = active;
-                Some(if active { Input::TriggerDown } else { Input::TriggerUp })
+        if let Some(i) = self.active_trigger {
+            let trigger = self.triggers[i];
+            let released = match (trigger.key, ev.key) {
+                (None, None) if ev.changed_modifier.is_some() => !Self::modifier_trigger_active(&trigger, ev.modifiers),
+                (Some(tk), Some(k)) if tk == k => !ev.is_key_down,
+                (Some(_), None) if ev.changed_modifier.is_some() => !trigger.modifiers.matches(ev.modifiers),
+                _ => false,
+            };
+            if released {
+                self.active_trigger = None;
+                return Some(Input::TriggerUp);
             }
-            (None, None) => None,
-            // Key trigger (e.g. F13, or Option+Space).
-            (Some(tk), Some(k)) if tk == k => {
-                if ev.is_key_down {
-                    if self.trigger_down || !self.trigger.modifiers.matches(ev.modifiers) {
-                        return None; // autorepeat or wrong modifiers
-                    }
-                    self.trigger_down = true;
-                    Some(Input::TriggerDown)
-                } else if self.trigger_down {
-                    self.trigger_down = false;
-                    Some(Input::TriggerUp)
-                } else {
-                    None
+            // Ignore autorepeat and presses of another configured trigger until the key that
+            // actually started this dictation is released.
+            if self.triggers.iter().any(|t| t.key == ev.key && ev.is_key_down) {
+                return None;
+            }
+        } else {
+            for (i, trigger) in self.triggers.iter().enumerate() {
+                let pressed = match (trigger.key, ev.key) {
+                    (None, None) if ev.changed_modifier.is_some() => Self::modifier_trigger_active(trigger, ev.modifiers),
+                    (Some(tk), Some(k)) if tk == k && ev.is_key_down => trigger.modifiers.matches(ev.modifiers),
+                    _ => false,
+                };
+                if pressed {
+                    self.active_trigger = Some(i);
+                    return Some(Input::TriggerDown);
                 }
             }
-            (_, Some(k)) if ev.is_key_down && !is_mouse(k) => {
+        }
+
+        match ev.key {
+            Some(k) if ev.is_key_down && !is_mouse(k) => {
                 if self.cancel.key == Some(k) && self.cancel.modifiers.matches(ev.modifiers) {
                     Some(Input::CancelKey)
                 } else {
                     Some(Input::OtherKey)
                 }
             }
-            // A modifier-trigger released while it is a *key* trigger's modifier, etc.: ignore,
-            // except a modifier-only trigger releasing through a key-bearing event is impossible.
-            _ => {
-                // Key trigger whose modifier was released mid-hold: treat as release.
-                if self.trigger.key.is_some() && self.trigger_down && ev.key.is_none() && ev.changed_modifier.is_some() && !self.trigger.modifiers.matches(ev.modifiers) {
-                    self.trigger_down = false;
-                    return Some(Input::TriggerUp);
-                }
-                None
-            }
+            _ => None,
         }
     }
 }
@@ -325,8 +323,12 @@ mod tests {
         KeyEvent { modifiers: mods, key, is_key_down: down, changed_modifier: changed }
     }
 
+    fn cls(triggers: &[&str]) -> Classifier {
+        Classifier::new(triggers.iter().map(|s| s.parse().unwrap()).collect(), "escape".parse().unwrap())
+    }
+
     fn fn_cls() -> Classifier {
-        Classifier::new("fn".parse().unwrap(), "escape".parse().unwrap())
+        cls(&["fn"])
     }
 
     #[test]
@@ -340,7 +342,7 @@ mod tests {
 
     #[test]
     fn classifier_right_ctrl_only() {
-        let mut c = Classifier::new("ctrlright".parse().unwrap(), "escape".parse().unwrap());
+        let mut c = cls(&["ctrlright"]);
         // Left Ctrl (normal shortcuts) must not trigger.
         assert_eq!(c.classify(&kev(Modifiers::CTRL_LEFT, None, true, Some(Modifiers::CTRL_LEFT))), None);
         assert_eq!(c.classify(&kev(Modifiers::empty(), None, false, Some(Modifiers::CTRL_LEFT))), None);
@@ -360,9 +362,27 @@ mod tests {
 
     #[test]
     fn classifier_key_trigger_ignores_autorepeat() {
-        let mut c = Classifier::new("f13".parse().unwrap(), "escape".parse().unwrap());
+        let mut c = cls(&["f13"]);
         assert_eq!(c.classify(&kev(Modifiers::empty(), Some(Key::F13), true, None)), Some(Input::TriggerDown));
         assert_eq!(c.classify(&kev(Modifiers::empty(), Some(Key::F13), true, None)), None);
         assert_eq!(c.classify(&kev(Modifiers::empty(), Some(Key::F13), false, None)), Some(Input::TriggerUp));
+    }
+
+    #[test]
+    fn classifier_accepts_multiple_triggers() {
+        let mut c = cls(&["optright", "f13"]);
+        assert_eq!(c.classify(&kev(Modifiers::OPT_RIGHT, None, true, Some(Modifiers::OPT_RIGHT))), Some(Input::TriggerDown));
+        assert_eq!(c.classify(&kev(Modifiers::empty(), None, false, Some(Modifiers::OPT_RIGHT))), Some(Input::TriggerUp));
+        assert_eq!(c.classify(&kev(Modifiers::empty(), Some(Key::F13), true, None)), Some(Input::TriggerDown));
+        assert_eq!(c.classify(&kev(Modifiers::empty(), Some(Key::F13), false, None)), Some(Input::TriggerUp));
+    }
+
+    #[test]
+    fn second_trigger_does_not_release_first_trigger() {
+        let mut c = cls(&["optright", "f13"]);
+        assert_eq!(c.classify(&kev(Modifiers::OPT_RIGHT, None, true, Some(Modifiers::OPT_RIGHT))), Some(Input::TriggerDown));
+        assert_eq!(c.classify(&kev(Modifiers::OPT_RIGHT, Some(Key::F13), true, None)), None);
+        assert_eq!(c.classify(&kev(Modifiers::empty(), Some(Key::F13), false, None)), None);
+        assert_eq!(c.classify(&kev(Modifiers::empty(), None, false, Some(Modifiers::OPT_RIGHT))), Some(Input::TriggerUp));
     }
 }

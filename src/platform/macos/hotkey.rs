@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub struct MacHotkey {
-    trigger: HkHotkey,
+    triggers: Vec<HkHotkey>,
     cancel: HkHotkey,
 }
 
@@ -23,7 +23,14 @@ impl MacHotkey {
                 default.parse().expect("default hotkey parses")
             })
         };
-        Self { trigger: parse(&cfg.push_to_talk, "ctrlright", "push_to_talk"), cancel: parse(&cfg.cancel, "escape", "cancel") }
+        let mut triggers = vec![parse(&cfg.push_to_talk, "ctrlright", "push_to_talk")];
+        for (i, trigger) in cfg.push_to_talk_alternates.iter().enumerate() {
+            let parsed = parse(trigger, "ctrlright", &format!("push_to_talk_alternates[{i}]"));
+            if !triggers.contains(&parsed) {
+                triggers.push(parsed);
+            }
+        }
+        Self { triggers, cancel: parse(&cfg.cancel, "escape", "cancel") }
     }
 }
 
@@ -41,9 +48,10 @@ impl Hotkey for MacHotkey {
         let blocked: Arc<Mutex<HashSet<HkHotkey>>> = Arc::new(Mutex::new(HashSet::new()));
         let listener = KeyboardListener::new_with_blocking(blocked.clone())
             .map_err(|e| anyhow!("cannot create the keyboard event tap: {e} (needs Accessibility + Input Monitoring)"))?;
-        tracing::info!("hotkey active: trigger={} cancel={}", self.trigger, self.cancel);
+        let trigger_names = self.triggers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        tracing::info!("hotkey active: triggers=[{}] cancel={}", trigger_names, self.cancel);
 
-        let mut classifier = Classifier::new(self.trigger, self.cancel);
+        let mut classifier = Classifier::new(self.triggers.clone(), self.cancel);
         let mut machine = Machine::new(Timing::default());
         let mut cancel_blocked = false;
 
