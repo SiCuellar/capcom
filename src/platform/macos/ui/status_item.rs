@@ -84,6 +84,7 @@ struct Shared {
     keyboard_permissions: Retained<NSMenuItem>,
     keyboard_menu: Retained<NSMenu>,
     shortcuts: Retained<NSMenu>,
+    pill_menu: Retained<NSMenu>,
     setup: Retained<NSMenuItem>,
     config_error: Retained<NSMenuItem>,
     recent: Retained<NSMenu>,
@@ -257,6 +258,20 @@ define_class!(
             with_shared(|s| s.pick_mic(tag));
         }
 
+        #[unsafe(method(editPill:))]
+        fn edit_pill(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) else { return };
+            let tag = item.tag();
+            let edit = if tag < 0 {
+                PILL_POSITIONS.get(tag.unsigned_abs() - 1).map(|&(position, _)| config::PillEdit::Position(position))
+            } else {
+                config::PillSetting::MENU.get(tag as usize).map(|&(setting, _)| config::PillEdit::Toggle(setting))
+            };
+            if let Some(edit) = edit {
+                menu_request(Request::EditPill { edit }, Duration::from_secs(5));
+            }
+        }
+
         #[unsafe(method(toggleLogin:))]
         fn toggle_login(&self, _sender: Option<&AnyObject>) {
             with_shared(|s| s.toggle_login());
@@ -343,6 +358,7 @@ impl StatusItem {
         let server = add("Server: checking…", None);
         let mic = add("Microphone: …", None);
         let mic_menu = add_submenu(&mic, mtm);
+        let pill_menu = add_submenu(&add("Transcription Pill", None), mtm);
         sep();
         let login = add("Launch at login", Some(sel!(toggleLogin:)));
         if !bundled {
@@ -361,6 +377,7 @@ impl StatusItem {
             keyboard_permissions,
             keyboard_menu,
             shortcuts,
+            pill_menu,
             setup,
             config_error,
             recent,
@@ -388,6 +405,7 @@ impl StatusItem {
         shared.maybe_check_server();
         shared.refresh_mic();
         shared.rebuild_shortcuts();
+        shared.rebuild_pill_menu();
         shared.show_history(Vec::new());
         Self { shared }
     }
@@ -425,9 +443,33 @@ impl UiComponent for StatusItem {
     }
 }
 
+const PILL_POSITIONS: [(config::PillPosition, &str); 3] = [
+    (config::PillPosition::Adaptive, "Near Text Field"),
+    (config::PillPosition::Caret, "Near Text Cursor"),
+    (config::PillPosition::Bottom, "Bottom of Screen"),
+];
+
 impl Shared {
+    fn rebuild_pill_menu(&self) {
+        let ui = self.cfg.borrow().ui;
+        let menu = &self.pill_menu;
+        let action = Some(sel!(editPill:));
+        menu.removeAllItems();
+        for (i, &(position, label)) in PILL_POSITIONS.iter().enumerate() {
+            self.menu_item(menu, label, action, -(i as isize + 1)).setState(isize::from(ui.pill_position == position));
+        }
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        for (i, &(setting, label)) in config::PillSetting::MENU.iter().enumerate() {
+            self.menu_item(menu, label, action, i as isize).setState(isize::from(setting.enabled(ui.pill_elements)));
+        }
+    }
+
     fn apply_config(&self, cfg: &Config) {
+        let ui_changed = self.cfg.borrow().ui != cfg.ui;
         *self.cfg.borrow_mut() = cfg.clone();
+        if ui_changed {
+            self.rebuild_pill_menu();
+        }
         self.hotkey_hint.setTitle(&NSString::from_str(&hotkey_hint(&cfg.hotkey.push_to_talk, &cfg.hotkey.push_to_talk_alternates)));
         self.setup.setHidden(cfg.setup_problem().is_none());
         self.rebuild_shortcuts();

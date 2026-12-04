@@ -154,10 +154,20 @@ push_to_talk_alternates = ["F13"]  # optional; every listed key can start/stop d
 cancel = "escape"
 
 [ui]                     # macOS only
-pill_position = "caret"  # pill floats by your text cursor; or "bottom" (bottom-center of the screen)
+pill_position = "adaptive"  # or "caret" / "bottom"
+
+[ui.pill_elements]       # macOS only, all enabled by default
+waveform = true
+elapsed_time = true
+microphone = true
+status = true
+hands_free = true
+detail = true            # retry message and where to find error details
 ```
 
-The pill finds your cursor through the Accessibility API, capped at 150 ms. If an app doesn't expose it (terminals, some web apps), the pill sits under the focused text field, then the window, then the screen. To see where it lands and why, run `capcom anchor-probe`.
+On macOS, open **Capcom → Transcription Pill** to choose a position or toggle any element. Changes are saved to TOML and take effect for the next dictation after the daemon reloads while idle. Turn off every element to hide the pill. Each omitted setting uses its default.
+
+**Near Text Field** (`adaptive`) centers the pill below the active text box when there's room and above it near the bottom of the screen. In full-size editors it follows the insertion point when available. **Near Text Cursor** (`caret`) prefers the caret in all apps. Both modes use Accessibility, with focused-window and screen fallbacks when the app provides limited information. **Bottom of Screen** (`bottom`) uses the screen under the mouse. Existing explicit `caret` and `bottom` settings keep their meaning. Run `capcom anchor-probe` to inspect placement. See the [synthetic pill screenshots](docs/assets/transcription-pill.png) for default and compact layouts.
 
 Handy commands:
 

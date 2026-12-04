@@ -123,7 +123,7 @@ pub fn run_daemon_app(cfg: Config, bundled: bool) -> ! {
 
     let host = UiHost::new(mtm);
     host.register(Box::new(StatusItem::new(mtm, &cfg, bundled)));
-    host.register(Box::new(super::pill::Pill::new(mtm, cfg.ui.pill_position)));
+    host.register(Box::new(super::pill::Pill::new(mtm, cfg.ui)));
 
     let shutdown = SHUTDOWN.get_or_init(|| Arc::new(Notify::new())).clone();
     let sink = host.sink();

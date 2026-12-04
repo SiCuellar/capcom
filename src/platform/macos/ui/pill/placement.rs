@@ -6,15 +6,9 @@
 //! - **Cocoa**: global, origin at the bottom-left of the primary screen, y grows upward.
 //!   [`ax_to_cocoa`] flips using the primary screen's height (`screens[0]`).
 //!
-//! Rules (all in Cocoa space, capsule rect = the visible pill, without the shadow margin):
-//! - Caret / small field: capsule ~[`GAP`] pt **below** the anchor, horizontally centered on it;
-//!   **above** the anchor if it would leave the visible frame at the bottom; clamped fully
-//!   inside the visible frame of the screen containing the anchor. Never overlaps the anchor
-//!   line unless neither side fits (then clamped below).
-//! - Tall field (> half the visible frame height, e.g. a whole editor or web area) and window:
-//!   bottom-center **inside** the visible portion of the element.
-//! - Mouse (no AX info / `pill_position = "bottom"`): bottom-center of the visible frame of the
-//!   screen under the mouse (the original behavior).
+//! Adaptive placement centers on the visible portion of an editable field, using the caret for
+//! editor-sized surfaces or when the field has no room above or below. Explicit caret and bottom
+//! modes use the existing caret, window and screen fallbacks.
 
 /// Gap between the anchor (caret line / field edge) and the capsule.
 pub const GAP: f64 = 8.0;
@@ -81,6 +75,8 @@ pub struct ScreenGeom {
 pub enum Anchor {
     Caret(Rect),
     Field(Rect),
+    /// An editable field with optional caret and focused window geometry.
+    AdaptiveField { field: Rect, caret: Option<Rect>, window: Option<Rect> },
     /// A field that fills most of its window or screen (editor, terminal, web area): the pill
     /// goes inside it, bottom-center of its visible portion.
     LargeField(Rect),
@@ -93,7 +89,7 @@ impl Anchor {
     pub fn strategy(&self) -> &'static str {
         match self {
             Anchor::Caret(_) => "caret",
-            Anchor::Field(_) | Anchor::LargeField(_) => "field",
+            Anchor::Field(_) | Anchor::LargeField(_) | Anchor::AdaptiveField { .. } => "field",
             Anchor::Window(_) => "window",
             Anchor::Mouse(..) => "screen",
         }
@@ -105,6 +101,8 @@ impl Anchor {
 pub enum Side {
     Below,
     Above,
+    Left,
+    Right,
     /// Neither side fit; clamped into the visible frame.
     Clamped,
     /// Bottom-center inside the element / window / visible frame.
@@ -219,11 +217,11 @@ fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
 fn beside(a: Rect, vf: Rect, w: f64, h: f64) -> (Rect, Side) {
     let x = clamp(a.mid_x() - w / 2.0, vf.x, vf.max_x() - w);
     let below = a.y - GAP - h;
-    if below >= vf.y {
+    if below >= vf.y && below + h <= vf.max_y() {
         return (Rect::new(x, below, w, h), Side::Below);
     }
     let above = a.max_y() + GAP;
-    if above + h <= vf.max_y() {
+    if above >= vf.y && above + h <= vf.max_y() {
         return (Rect::new(x, above, w, h), Side::Above);
     }
     (Rect::new(x, clamp(below, vf.y, vf.max_y() - h), w, h), Side::Clamped)
@@ -237,19 +235,81 @@ fn inside_bottom(area: Rect, vf: Rect, w: f64, h: f64) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+fn most_visible_screen(rect: Rect, screens: &[ScreenGeom]) -> Option<usize> {
+    screens.iter().enumerate().filter_map(|(i, screen)| {
+        let visible = screen.visible.intersect(&rect)?;
+        Some((i, visible.w * visible.h))
+    }).max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(i, _)| i)
+}
+
+fn place_field(
+    field: Rect,
+    caret: Option<Rect>,
+    window: Option<Rect>,
+    screens: &[ScreenGeom],
+    w: f64,
+    h: f64,
+) -> Option<Placement> {
+    let ph = primary_h(screens);
+    let field = ax_to_cocoa(field, ph);
+    let caret = caret.map(|r| ax_to_cocoa(r, ph)).filter(|r| {
+        // Some apps report a caret a point or two beyond the focus rect.
+        let (x, y) = (r.mid_x(), r.mid_y());
+        x >= field.x - 2.0 && x <= field.max_x() + 2.0 && y >= field.y - 2.0 && y <= field.max_y() + 2.0
+    });
+    let caret_screen = caret.and_then(|r| {
+        screens.iter().position(|s| s.visible.contains(r.mid_x(), r.mid_y()) && s.visible.intersect(&field).is_some())
+    });
+    let screen = caret_screen.or_else(|| most_visible_screen(field, screens))
+        .or_else(|| screen_for_point(screens, field.mid_x(), field.mid_y()))?;
+    let vf = screens[screen].visible;
+    let editor = field.h >= vf.h * 0.65 || window.is_some_and(|win| {
+        field.h >= 220.0 && field.h >= win.h * 0.8 && field.w >= win.w * 0.75
+    });
+    let visible = field.intersect(&vf).unwrap_or(field);
+    // Use the visible horizontal midpoint while testing the actual top and bottom edges.
+    let centered = Rect::new(visible.x, field.y, visible.w, field.h);
+    let (capsule, side) = beside(centered, vf, w, h);
+    if let Some(caret) = caret.filter(|_| caret_screen.is_some() && (editor || side == Side::Clamped)) {
+        let (capsule, side) = beside(caret, vf, w, h);
+        return Some(Placement { capsule, side, screen });
+    }
+    if side != Side::Clamped {
+        return Some(Placement { capsule, side, screen });
+    }
+    // If the field spans most of the height and has no visible caret, try either side.
+    let left = field.x - GAP - w;
+    let right = field.max_x() + GAP;
+    let y = clamp(visible.mid_y() - h / 2.0, vf.y, vf.max_y() - h);
+    let (capsule, side) = if right + w <= vf.max_x() {
+        (Rect::new(right, y, w, h), Side::Right)
+    } else if left >= vf.x {
+        (Rect::new(left, y, w, h), Side::Left)
+    } else {
+        (inside_bottom(field, vf, w, h), Side::InsideBottom)
+    };
+    Some(Placement { capsule, side, screen })
+}
+
 /// Compute the capsule rect for `anchor` with a `w` x `h` capsule.
 pub fn place(anchor: Anchor, screens: &[ScreenGeom], w: f64, h: f64) -> Option<Placement> {
     let ph = primary_h(screens);
     let (c, px, py) = match anchor {
+        Anchor::AdaptiveField { field, caret, window } => return place_field(field, caret, window, screens, w, h),
         Anchor::Mouse(x, y) => (Rect::new(x, y, 0.0, 0.0), x, y),
         Anchor::Caret(r) | Anchor::Field(r) | Anchor::LargeField(r) | Anchor::Window(r) => {
             let c = ax_to_cocoa(r, ph);
             (c, c.mid_x(), c.mid_y())
         }
     };
-    let screen = screen_for_point(screens, px, py)?;
+    let screen = if matches!(anchor, Anchor::Window(_) | Anchor::LargeField(_) | Anchor::Field(_)) {
+        most_visible_screen(c, screens)
+    } else {
+        None
+    }.or_else(|| screen_for_point(screens, px, py))?;
     let vf = screens[screen].visible;
     let (capsule, side) = match anchor {
+        Anchor::AdaptiveField { .. } => unreachable!("adaptive placement returned earlier"),
         Anchor::Caret(_) => beside(c, vf, w, h),
         Anchor::LargeField(_) => (inside_bottom(c, vf, w, h), Side::InsideBottom),
         Anchor::Field(_) if c.h > vf.h / 2.0 => (inside_bottom(c, vf, w, h), Side::InsideBottom),
@@ -354,6 +414,62 @@ mod tests {
         let p = place(Anchor::Field(f), &s, W, H).unwrap();
         assert_eq!(p.side, Side::Above);
         assert_eq!(p.capsule.y, ax_to_cocoa(f, 982.0).max_y() + GAP);
+    }
+
+    #[test]
+    fn adaptive_centers_a_multiline_composer_above_the_dock() {
+        let s = screens();
+        let field = Rect::new(320.0, 710.0, 880.0, 190.0);
+        let caret = Some(Rect::new(360.0, 844.0, 0.0, 18.0));
+        let p = place(Anchor::AdaptiveField { field, caret, window: None }, &s, W, H).unwrap();
+        assert_eq!(p.side, Side::Above);
+        assert_eq!(p.capsule.mid_x(), field.mid_x());
+        assert!(p.capsule.intersect(&ax_to_cocoa(field, 982.0)).is_none());
+    }
+
+    #[test]
+    fn adaptive_preserves_the_caret_in_an_editor() {
+        let s = screens();
+        let field = Rect::new(100.0, 50.0, 900.0, 850.0);
+        let caret = Rect::new(135.0, 140.0, 0.0, 18.0);
+        let p = place(Anchor::AdaptiveField { field, caret: Some(caret), window: None }, &s, W, H);
+        assert_eq!(p, place(Anchor::Caret(caret), &s, W, H));
+    }
+
+    #[test]
+    fn adaptive_spanning_field_centers_on_caret_display() {
+        let s = screens();
+        let field = Rect::new(1300.0, 250.0, 1200.0, 80.0);
+        let caret = Some(Rect::new(1400.0, 270.0, 0.0, 18.0));
+        let p = place(Anchor::AdaptiveField { field, caret, window: None }, &s, W, H).unwrap();
+        assert_eq!(p.screen, 0);
+        assert_eq!(p.side, Side::Below);
+        assert_eq!(p.capsule.mid_x(), (1300.0 + 1512.0) / 2.0);
+        assert!(inside(p.capsule, s[0].visible));
+        let p = place(Anchor::AdaptiveField { field, caret: None, window: None }, &s, W, H).unwrap();
+        assert_eq!(p.screen, 1);
+        assert_eq!(p.capsule.mid_x(), (1512.0 + 2500.0) / 2.0);
+    }
+
+    #[test]
+    fn adaptive_ignores_a_stale_caret_outside_the_field() {
+        let s = screens();
+        let field = Rect::new(20.0, 0.0, 1460.0, 1000.0);
+        let caret = Some(Rect::new(2500.0, 270.0, 0.0, 18.0));
+        let p = place(Anchor::AdaptiveField { field, caret, window: None }, &s, W, H).unwrap();
+        assert_eq!(p.side, Side::InsideBottom);
+        assert_eq!(p.screen, 0);
+        assert!(inside(p.capsule, s[0].visible));
+    }
+
+    #[test]
+    fn adaptive_uses_the_side_of_a_tall_field_without_a_caret() {
+        let s = screens();
+        let field = Rect::new(350.0, 0.0, 600.0, 1000.0);
+        let p = place(Anchor::AdaptiveField { field, caret: None, window: None }, &s, W, H).unwrap();
+        assert_eq!(p.side, Side::Right);
+        assert_eq!(p.capsule.x, field.max_x() + GAP);
+        assert!(inside(p.capsule, s[0].visible));
     }
 
     #[test]

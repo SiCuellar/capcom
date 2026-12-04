@@ -25,6 +25,8 @@ pub enum Request {
     ReprocessTranscript { entry: crate::history::Entry },
     #[cfg(target_os = "macos")]
     SaveHotkey { slot: Option<usize>, expected: crate::config::HotkeyConfig, trigger: Option<String> },
+    #[cfg(target_os = "macos")]
+    EditPill { edit: crate::config::PillEdit },
     History {
         #[serde(default = "default_n")]
         n: usize,

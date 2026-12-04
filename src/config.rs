@@ -76,30 +76,154 @@ pub struct HistoryConfig {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PillPosition {
-    /// Next to the text insertion point (Accessibility API), falling back to the focused field,
-    /// the focused window, then `bottom`.
+    /// Prefer the focused text field, with caret and screen fallbacks.
     #[default]
+    Adaptive,
+    /// Prefer the text insertion point.
     Caret,
     /// Bottom-center of the screen under the mouse.
     Bottom,
+}
+
+impl PillPosition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::Caret => "caret",
+            Self::Bottom => "bottom",
+        }
+    }
 }
 
 impl std::str::FromStr for PillPosition {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "adaptive" => Ok(Self::Adaptive),
             "caret" => Ok(Self::Caret),
             "bottom" => Ok(Self::Bottom),
-            _ => Err(anyhow::anyhow!("pill position must be \"caret\" or \"bottom\", got {s:?}")),
+            _ => Err(anyhow::anyhow!("pill position must be adaptive, caret, or bottom, got {s:?}")),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct UiConfig {
-    /// `caret` (default) or `bottom`.
     pub pill_position: PillPosition,
+    pub pill_elements: PillElements,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PillElements {
+    pub waveform: bool,
+    pub elapsed_time: bool,
+    pub microphone: bool,
+    pub status: bool,
+    pub hands_free: bool,
+    pub detail: bool,
+}
+
+impl Default for PillElements {
+    fn default() -> Self {
+        Self { waveform: true, elapsed_time: true, microphone: true, status: true, hands_free: true, detail: true }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PillSetting {
+    Waveform,
+    ElapsedTime,
+    Microphone,
+    Status,
+    HandsFree,
+    Detail,
+}
+
+#[cfg(target_os = "macos")]
+impl PillSetting {
+    pub const MENU: [(Self, &'static str); 6] = [
+        (Self::Waveform, "Waveform"),
+        (Self::ElapsedTime, "Elapsed Time"),
+        (Self::Microphone, "Microphone Name"),
+        (Self::Status, "Status Text"),
+        (Self::HandsFree, "Hands-Free Indicator"),
+        (Self::Detail, "Retry and Error Detail"),
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Waveform => "waveform",
+            Self::ElapsedTime => "elapsed_time",
+            Self::Microphone => "microphone",
+            Self::Status => "status",
+            Self::HandsFree => "hands_free",
+            Self::Detail => "detail",
+        }
+    }
+
+    pub fn enabled(self, elements: PillElements) -> bool {
+        match self {
+            Self::Waveform => elements.waveform,
+            Self::ElapsedTime => elements.elapsed_time,
+            Self::Microphone => elements.microphone,
+            Self::Status => elements.status,
+            Self::HandsFree => elements.hands_free,
+            Self::Detail => elements.detail,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PillEdit {
+    Toggle(PillSetting),
+    Position(PillPosition),
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn save_pill_edit(path: &Path, edit: PillEdit) -> Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    write_private_atomic(path, &edit_pill_text(&text, edit)?)
+}
+
+#[cfg(target_os = "macos")]
+fn edit_pill_text(text: &str, edit: PillEdit) -> Result<String> {
+    use toml_edit::{value, DocumentMut, Item, Table, TableLike};
+
+    fn table<'a>(parent: &'a mut dyn TableLike, key: &str) -> Result<&'a mut dyn TableLike> {
+        parent.entry(key).or_insert(Item::Table(Table::new())).as_table_like_mut()
+            .with_context(|| format!("{key} must be a TOML table"))
+    }
+
+    fn set(table: &mut dyn TableLike, key: &str, mut new: Item) {
+        if let (Some(old), Some(new)) = (table.get(key).and_then(Item::as_value), new.as_value_mut()) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        table.insert(key, new);
+    }
+
+    let cfg = Config::from_toml(text)?;
+    let mut doc = text.parse::<DocumentMut>()?;
+    let ui = table(doc.as_table_mut(), "ui")?;
+    match edit {
+        PillEdit::Position(position) => set(ui, "pill_position", value(position.as_str())),
+        PillEdit::Toggle(setting) => {
+            let elements = table(ui, "pill_elements")?;
+            set(elements, setting.key(), value(!setting.enabled(cfg.ui.pill_elements)));
+        }
+    }
+    let edited = doc.to_string();
+    Config::from_toml(&edited)?;
+    Ok(edited)
 }
 
 impl Default for ServerConfig {
@@ -420,19 +544,44 @@ mod tests {
         assert_eq!(c.cleanup.skip_under_words, 4);
         assert_eq!(c.audio.min_clip_ms, 500);
         assert_eq!(c.history.keep, 500);
-        assert_eq!(c.ui.pill_position, PillPosition::Caret);
+        assert_eq!(c.ui.pill_position, PillPosition::Adaptive);
     }
 
     #[test]
     fn pill_position_parses_and_defaults() {
         // Config files written before `[ui]` existed keep working.
-        assert_eq!(Config::from_toml("[history]\nkeep = 3\n").unwrap().ui.pill_position, PillPosition::Caret);
+        assert_eq!(Config::from_toml("[history]\nkeep = 3\n").unwrap().ui.pill_position, PillPosition::Adaptive);
         let c = Config::from_toml("[ui]\npill_position = \"bottom\"\n").unwrap();
         assert_eq!(c.ui.pill_position, PillPosition::Bottom);
         assert!(Config::from_toml("[ui]\npill_position = \"middle\"\n").is_err());
         assert!(c.to_toml().unwrap().contains("pill_position = \"bottom\""));
         assert_eq!("Caret".parse::<PillPosition>().unwrap(), PillPosition::Caret);
         assert!("x".parse::<PillPosition>().is_err());
+    }
+
+    #[test]
+    fn pill_elements_default_independently_in_legacy_and_partial_configs() {
+        let legacy = Config::from_toml("[ui]\npill_position = \"caret\"\n").unwrap();
+        assert_eq!(legacy.ui.pill_position, PillPosition::Caret);
+        assert_eq!(legacy.ui.pill_elements, PillElements::default());
+        let partial = Config::from_toml("[ui.pill_elements]\nwaveform = false\ndetail = false\n").unwrap();
+        assert_eq!(partial.ui.pill_elements, PillElements { waveform: false, detail: false, ..PillElements::default() });
+        assert_eq!(Config::from_toml(&partial.to_toml().unwrap()).unwrap(), partial);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn menu_edits_preserve_comments_and_other_settings() {
+        let src = "# Config\n[ui]\npill_position = \"bottom\" # Dock\n[ui.pill_elements]\nwaveform = true # Meter\n[history]\nkeep = 9\n";
+        let toggled = edit_pill_text(src, PillEdit::Toggle(PillSetting::Waveform)).unwrap();
+        assert_eq!(toggled, src.replace("true # Meter", "false # Meter"));
+        let moved = edit_pill_text(&toggled, PillEdit::Position(PillPosition::Adaptive)).unwrap();
+        assert_eq!(moved, toggled.replace("\"bottom\"", "\"adaptive\""));
+        let empty = edit_pill_text("", PillEdit::Toggle(PillSetting::Detail)).unwrap();
+        assert!(!Config::from_toml(&empty).unwrap().ui.pill_elements.detail);
+        let inline = edit_pill_text("ui = { pill_position = 'caret' }", PillEdit::Toggle(PillSetting::Detail)).unwrap();
+        assert!(!Config::from_toml(&inline).unwrap().ui.pill_elements.detail);
+        assert!(edit_pill_text("[ui", PillEdit::Toggle(PillSetting::Detail)).is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use super::Pill;
 use crate::audio::capture::CpalSource;
 use crate::audio::AudioSource;
-use crate::config::{AudioConfig, PillPosition};
+use crate::config::{AudioConfig, PillPosition, UiConfig};
 use crate::ui::{UiComponent, UiEvent, UiState};
 use anyhow::{Context, Result};
 use block2::RcBlock;
@@ -149,7 +149,7 @@ pub fn probe(delay_s: f64, count: u32, position: PillPosition, pid: Option<i32>)
         println!("screen {i}: frame={:?} visible={:?}", g.frame, g.visible);
     }
     for i in 0..count.max(1) {
-        let (_, desc) = super::compute_placement(&geoms, position, pid);
+        let (_, desc) = super::compute_placement(&geoms, UiConfig { pill_position: position, ..UiConfig::default() }, pid);
         println!("probe {}: {desc}", i + 1);
     }
     Ok(())
@@ -157,7 +157,7 @@ pub fn probe(delay_s: f64, count: u32, position: PillPosition, pid: Option<i32>)
 
 /// Run the demo. Blocks in `NSApplication::run` and exits the process when done.
 /// Must be called on the main thread.
-pub fn run(mode: DemoMode, seconds: Option<f64>, audio: &AudioConfig, position: PillPosition) -> Result<()> {
+pub fn run(mode: DemoMode, seconds: Option<f64>, audio: &AudioConfig, ui: UiConfig) -> Result<()> {
     let mtm = MainThreadMarker::new().context("pill-demo must run on the main thread")?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -175,10 +175,14 @@ pub fn run(mode: DemoMode, seconds: Option<f64>, audio: &AudioConfig, position: 
     } else {
         None
     };
+    let snap_dir = std::env::var_os("CAPCOM_PILL_SNAPSHOTS").map(std::path::PathBuf::from);
+    if let Some(dir) = &snap_dir {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     let listen_s = seconds.unwrap_or(if mode == DemoMode::Mic { 8.0 } else { 4.0 }).max(0.5);
 
     let driver = RefCell::new(Driver {
-        pill: Pill::new(mtm, position),
+        pill: Pill::new(mtm, ui),
         t0: Instant::now(),
         mode,
         listen_s,
@@ -196,7 +200,7 @@ pub fn run(mode: DemoMode, seconds: Option<f64>, audio: &AudioConfig, position: 
             }
             v
         },
-        snap_dir: std::env::var_os("CAPCOM_PILL_SNAPSHOTS").map(std::path::PathBuf::from),
+        snap_dir,
     });
     let block = RcBlock::new(move |_t: NonNull<NSTimer>| {
         let keep = driver.try_borrow_mut().map(|mut d| d.tick()).unwrap_or(true);

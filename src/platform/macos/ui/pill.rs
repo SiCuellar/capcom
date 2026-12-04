@@ -1,11 +1,8 @@
 //! Floating "pill" overlay (Wispr Flow bar style): a small near-black capsule with white vertical
 //! bars that follow the voice.
 //!
-//! - Position (`[ui] pill_position`): `caret` (default) anchors it just below the text insertion
-//!   point of the focused app, found via the Accessibility API when the pill appears
-//!   ([`anchor`] + pure geometry in [`placement`]), falling back to the focused field, the focused
-//!   window, then the bottom-center of the screen under the mouse (`bottom`). The position is
-//!   fixed for the rest of that dictation (it does not chase the caret).
+//! - Placement uses the focused text field or caret when available, with window and mouse-screen
+//!   fallbacks. The overlay keeps its position throughout each dictation.
 //! - Non-activating, borderless `NSPanel`: never becomes key/main, never steals focus from the
 //!   app being dictated into. Shown with `orderFrontRegardless`, never `makeKeyAndOrderFront`.
 //! - Floats above everything at status-window level, on all Spaces and over full-screen apps.
@@ -21,9 +18,8 @@ pub mod anim;
 pub mod demo;
 pub mod placement;
 
-use crate::config::PillPosition;
+use crate::config::{PillElements, PillPosition, UiConfig};
 use crate::ui::{UiComponent, UiEvent, UiState};
-use placement::{Anchor, Placement, ScreenGeom};
 use anim::{Animator, Frame, BARS, BAR_GAP, BAR_MIN_H, BAR_W};
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -35,15 +31,38 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGPath};
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer};
-use objc2_quartz_core::{kCATruncationEnd, CALayer, CATextLayer, CATransaction, CATransform3D};
+use objc2_quartz_core::{kCAAlignmentCenter, kCAAlignmentLeft, kCATruncationEnd, CALayer, CATextLayer, CATransaction, CATransform3D};
+use placement::{Anchor, Placement, ScreenGeom};
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
-/// Visible capsule size (points).
-pub const PILL_W: f64 = 246.0;
-pub const PILL_H: f64 = 54.0;
+/// Visible capsule height (points).
+const PILL_H: f64 = 54.0;
+const METER_W: f64 = BARS as f64 * BAR_W + (BARS as f64 - 1.0) * BAR_GAP;
+const PADDING: f64 = 16.0;
+
+fn text_width(elements: PillElements) -> f64 {
+    if elements.status || elements.microphone {
+        184.0
+    } else if elements.detail {
+        150.0
+    } else if elements.hands_free {
+        125.0
+    } else if elements.elapsed_time {
+        60.0
+    } else {
+        0.0
+    }
+}
+
+fn capsule_width(elements: PillElements) -> f64 {
+    let text = text_width(elements);
+    let meter = if elements.waveform { METER_W } else { 0.0 };
+    let gap = if text > 0.0 && meter > 0.0 { 13.0 } else { 0.0 };
+    (text + meter + gap + 2.0 * PADDING).max(PILL_H)
+}
 /// Transparent margin around the capsule so its shadow is not clipped by the window.
 const MARGIN: f64 = 18.0;
 const FPS: f64 = 60.0;
@@ -60,6 +79,8 @@ struct Inner {
     title: Retained<CATextLayer>,
     detail: Retained<CATextLayer>,
     started: Option<Instant>,
+    microphone: String,
+    has_content: bool,
     hands_free: bool,
     last_second: Option<u64>,
     timer: Option<Retained<NSTimer>>,
@@ -67,7 +88,8 @@ struct Inner {
     last: Instant,
     last_tint: f32,
     on_screen: bool,
-    position: PillPosition,
+    config: UiConfig,
+    active_config: UiConfig,
     /// Human-readable description of the last placement (strategy, rects, timing).
     last_placement: String,
     weak: Weak<RefCell<Inner>>,
@@ -87,8 +109,8 @@ fn lerp4(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
 }
 
 impl Pill {
-    pub fn new(mtm: MainThreadMarker, position: PillPosition) -> Self {
-        let win_w = PILL_W + 2.0 * MARGIN;
+    pub fn new(mtm: MainThreadMarker, config: UiConfig) -> Self {
+        let win_w = capsule_width(config.pill_elements) + 2.0 * MARGIN;
         let win_h = PILL_H + 2.0 * MARGIN;
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(win_w, win_h));
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -125,8 +147,6 @@ impl Pill {
         let scale = NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()).unwrap_or(2.0);
         let capsule = CALayer::layer();
         capsule.setContentsScale(scale);
-        capsule.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(PILL_W, PILL_H)));
-        capsule.setPosition(CGPoint::new(win_w / 2.0, win_h / 2.0));
         capsule.setCornerRadius(PILL_H / 2.0);
         capsule.setBackgroundColor(Some(&cg(FILL)));
         capsule.setBorderWidth(1.0);
@@ -135,35 +155,23 @@ impl Pill {
         capsule.setShadowOpacity(0.45);
         capsule.setShadowRadius(8.0);
         capsule.setShadowOffset(CGSize::new(0.0, -2.0));
-        let sp = unsafe {
-            CGPath::with_rounded_rect(
-                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(PILL_W, PILL_H)),
-                PILL_H / 2.0,
-                PILL_H / 2.0,
-                std::ptr::null(),
-            )
-        };
-        capsule.setShadowPath(Some(&sp));
         root.addSublayer(&capsule);
 
-        let total = BARS as f64 * BAR_W + (BARS as f64 - 1.0) * BAR_GAP;
-        let x0 = PILL_W - 16.0 - total + BAR_W / 2.0;
         let white = cg([1.0, 1.0, 1.0, 1.0]);
         let bars = (0..BARS)
-            .map(|i| {
+            .map(|_| {
                 let b = CALayer::layer();
                 b.setContentsScale(scale);
                 b.setBackgroundColor(Some(&white));
                 b.setCornerRadius(BAR_W / 2.0);
                 b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(BAR_W, BAR_MIN_H)));
-                b.setPosition(CGPoint::new(x0 + i as f64 * (BAR_W + BAR_GAP), PILL_H / 2.0));
                 capsule.addSublayer(&b);
                 b
             })
             .collect();
 
-        let title = text_layer(scale, 13.0, 29.0, PILL_W - total - 41.0, [1.0, 1.0, 1.0, 1.0]);
-        let detail = text_layer(scale, 11.0, 10.0, PILL_W - total - 41.0, [0.83, 0.83, 0.85, 1.0]);
+        let title = text_layer(scale, 13.0, [1.0, 1.0, 1.0, 1.0]);
+        let detail = text_layer(scale, 11.0, [0.83, 0.83, 0.85, 1.0]);
         capsule.addSublayer(&title);
         capsule.addSublayer(&detail);
 
@@ -176,6 +184,8 @@ impl Pill {
                 title,
                 detail,
                 started: None,
+                microphone: String::new(),
+                has_content: false,
                 hands_free: false,
                 last_second: None,
                 timer: None,
@@ -183,7 +193,8 @@ impl Pill {
                 last: Instant::now(),
                 last_tint: 0.0,
                 on_screen: false,
-                position,
+                config,
+                active_config: config,
                 last_placement: String::new(),
                 weak: weak.clone(),
             })
@@ -212,7 +223,7 @@ impl Pill {
         let inner = self.inner.borrow();
         let Some(view) = inner.panel.contentView() else { anyhow::bail!("no content view") };
         let Some(root) = view.layer() else { anyhow::bail!("no root layer") };
-        let (w, h, k) = (PILL_W + 2.0 * MARGIN, PILL_H + 2.0 * MARGIN, 3.0);
+        let (w, h, k) = (capsule_width(inner.active_config.pill_elements) + 2.0 * MARGIN, PILL_H + 2.0 * MARGIN, 3.0);
         let (pw, ph) = ((2.0 * w * k) as usize, (h * k) as usize);
         let cs = CGColorSpace::new_device_rgb();
         let ctx = unsafe {
@@ -238,12 +249,11 @@ impl Pill {
     }
 }
 
-fn text_layer(scale: f64, font_size: f64, y: f64, width: f64, color: [f64; 4]) -> Retained<CATextLayer> {
+fn text_layer(scale: f64, font_size: f64, color: [f64; 4]) -> Retained<CATextLayer> {
     let layer = CATextLayer::layer();
     layer.setContentsScale(scale);
     layer.setFontSize(font_size);
     layer.setForegroundColor(Some(&cg(color)));
-    layer.setFrame(CGRect::new(CGPoint::new(16.0, y), CGSize::new(width, 16.0)));
     unsafe { layer.setTruncationMode(kCATruncationEnd) };
     layer
 }
@@ -256,19 +266,27 @@ fn set_label(layer: &CATextLayer, label: &str) {
 impl UiComponent for Pill {
     fn handle(&mut self, ev: &UiEvent) {
         let mut inner = self.inner.borrow_mut();
+        let listening = matches!(ev, UiEvent::State(UiState::Listening));
+        let reanchor = !inner.on_screen || listening;
+        if reanchor {
+            inner.active_config = inner.config;
+        }
         match ev {
             UiEvent::Recording { microphone, started } => {
                 inner.started = Some(*started);
-                set_label(&inner.detail, microphone.as_deref().unwrap_or("Microphone"));
+                inner.microphone = microphone.as_deref().unwrap_or("Microphone").into();
+                inner.hands_free = false;
+                return;
             }
             UiEvent::HandsFree => {
                 inner.hands_free = true;
                 inner.last_second = None;
+                inner.update_elapsed();
             }
             UiEvent::State(UiState::Listening) => {
                 if inner.started.is_none() {
                     inner.started = Some(Instant::now());
-                    set_label(&inner.detail, "Microphone");
+                    inner.microphone = "Microphone".into();
                 }
                 inner.last_second = None;
                 inner.update_elapsed();
@@ -285,11 +303,14 @@ impl UiComponent for Pill {
                 tracing::debug!("pill error flash: {msg}");
                 inner.set_status("Dictation error", "Details in menu bar");
             }
-            UiEvent::ConfigChanged(cfg) => inner.position = cfg.ui.pill_position,
+            UiEvent::ConfigChanged(cfg) => {
+                inner.config = cfg.ui;
+                return;
+            }
             _ => {}
         }
         if inner.anim.event(ev) {
-            inner.ensure_shown();
+            inner.ensure_shown(reanchor);
         }
     }
 }
@@ -298,26 +319,68 @@ impl Inner {
     fn set_status(&mut self, title: &str, detail: &str) {
         self.started = None;
         self.hands_free = false;
-        set_label(&self.title, title);
-        set_label(&self.detail, detail);
+        let elements = self.active_config.pill_elements;
+        self.has_content = self.set_labels(if elements.status { title } else { "" }, if elements.detail { detail } else { "" });
     }
 
     fn update_elapsed(&mut self) {
         let Some(started) = self.started else { return };
-        let seconds = started.elapsed().as_secs();
-        if self.last_second != Some(seconds) {
-            self.last_second = Some(seconds);
-            let mode = if self.hands_free { "Hands-free" } else { "Recording" };
-            set_label(&self.title, &format!("{mode}  {}:{:02}", seconds / 60, seconds % 60));
+        let elements = self.active_config.pill_elements;
+        let seconds = if elements.elapsed_time { started.elapsed().as_secs() } else { 0 };
+        if self.last_second == Some(seconds) {
+            return;
         }
+        self.last_second = Some(seconds);
+        let mode = if elements.hands_free && self.hands_free {
+            "Hands-free"
+        } else if elements.status {
+            "Recording"
+        } else {
+            ""
+        };
+        let clock;
+        let title = if elements.elapsed_time {
+            let sep = if mode.is_empty() { "" } else { "  " };
+            clock = format!("{mode}{sep}{}:{:02}", seconds / 60, seconds % 60);
+            &clock
+        } else {
+            mode
+        };
+        self.has_content = self.set_labels(title, if elements.microphone { &self.microphone } else { "" });
     }
 
-    fn ensure_shown(&mut self) {
-        if !self.on_screen {
+    fn set_labels(&self, title: &str, detail: &str) -> bool {
+        let elements = self.active_config.pill_elements;
+        let single = title.is_empty() || detail.is_empty();
+        let alignment = if elements.waveform { unsafe { kCAAlignmentLeft } } else { unsafe { kCAAlignmentCenter } };
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.title.setAlignmentMode(alignment);
+        self.detail.setAlignmentMode(alignment);
+        for (layer, text, y) in [(&self.title, title, 28.0), (&self.detail, detail, 10.0)] {
+            set_label(layer, text);
+            layer.setHidden(text.is_empty());
+            let y = if single { (PILL_H - 16.0) / 2.0 } else { y };
+            layer.setFrame(CGRect::new(CGPoint::new(PADDING, y), CGSize::new(text_width(elements), 16.0)));
+        }
+        CATransaction::commit();
+        elements.waveform || !title.is_empty() || !detail.is_empty()
+    }
+
+    fn ensure_shown(&mut self, reanchor: bool) {
+        let elements = self.active_config.pill_elements;
+        if !elements.waveform && text_width(elements) == 0.0 {
+            self.hide();
+            self.anim = Animator::new();
+            return;
+        }
+        if reanchor {
             self.place();
             self.last = Instant::now();
             let f = self.anim.tick(0.0);
             self.apply(&f);
+        }
+        if !self.on_screen {
             self.panel.orderFrontRegardless();
             self.on_screen = true;
         }
@@ -342,9 +405,26 @@ impl Inner {
     /// Anchor to the caret / focused field / window (or the screen under the mouse), once per show.
     fn place(&mut self) {
         let (screens, geoms) = screen_geoms(self.mtm);
-        let (p, desc) = compute_placement(&geoms, self.position, None);
+        let elements = self.active_config.pill_elements;
+        let width = capsule_width(elements);
+        let (p, desc) = compute_placement(&geoms, self.active_config, None);
         let Some(p) = p else { return };
-        self.panel.setFrameOrigin(window_origin(&p));
+        let (win_w, win_h) = (width + 2.0 * MARGIN, PILL_H + 2.0 * MARGIN);
+        self.panel.setFrame_display(NSRect::new(window_origin(&p), NSSize::new(win_w, win_h)), false);
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width, PILL_H));
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.capsule.setBounds(bounds);
+        self.capsule.setPosition(CGPoint::new(win_w / 2.0, win_h / 2.0));
+        let radius = PILL_H / 2.0;
+        let shadow = unsafe { CGPath::with_rounded_rect(bounds, radius, radius, std::ptr::null()) };
+        self.capsule.setShadowPath(Some(&shadow));
+        let x0 = width - PADDING - METER_W + BAR_W / 2.0;
+        for (i, bar) in self.bars.iter().enumerate() {
+            bar.setHidden(!elements.waveform);
+            bar.setPosition(CGPoint::new(x0 + i as f64 * (BAR_W + BAR_GAP), PILL_H / 2.0));
+        }
+        CATransaction::commit();
         tracing::debug!("pill placed: {desc}");
         self.last_placement = desc;
         if let Some(screen) = screens.get(p.screen) {
@@ -366,11 +446,17 @@ impl Inner {
         let f = self.anim.tick(dt);
         self.apply(&f);
         if !f.visible {
+            self.hide();
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.on_screen {
             self.panel.orderOut(None);
             self.on_screen = false;
-            if let Some(t) = self.timer.take() {
-                t.invalidate();
-            }
+        }
+        if let Some(t) = self.timer.take() {
+            t.invalidate();
         }
     }
 
@@ -388,7 +474,7 @@ impl Inner {
             self.last_tint = f.tint;
         }
         CATransaction::commit();
-        self.panel.setAlphaValue(f.alpha as CGFloat);
+        self.panel.setAlphaValue(if self.has_content { f.alpha as CGFloat } else { 0.0 });
     }
 }
 
@@ -400,26 +486,34 @@ pub fn screen_geoms(mtm: MainThreadMarker) -> (Vec<Retained<NSScreen>>, Vec<Scre
     (screens, geoms)
 }
 
-/// Run the anchor lookup (if `position` is `caret`) and the placement geometry.
+/// Run the anchor lookup (unless screen-bottom mode is selected) and the placement geometry.
 /// Returns the placement and a one-line description for logs / `anchor-probe`.
 /// `target`: probe this pid instead of the focused app (debugging).
-pub fn compute_placement(geoms: &[ScreenGeom], position: PillPosition, target: Option<i32>) -> (Option<Placement>, String) {
+pub fn compute_placement(geoms: &[ScreenGeom], config: UiConfig, target: Option<i32>) -> (Option<Placement>, String) {
     let mouse = NSEvent::mouseLocation();
     let mut desc = String::new();
-    let anchor = match position {
+    let anchor = match config.pill_position {
         PillPosition::Bottom => {
             desc.push_str("strategy=screen (pill_position=bottom)");
             None
         }
-        PillPosition::Caret => {
+        PillPosition::Caret | PillPosition::Adaptive => {
             let rep = anchor::find_anchor_for(geoms, target);
             desc = rep.to_string();
-            rep.anchor
+            if config.pill_position == PillPosition::Adaptive {
+                rep.adaptive_anchor()
+            } else {
+                rep.anchor
+            }
         }
     };
-    let mut p = anchor.and_then(|a| placement::place(a, geoms, PILL_W, PILL_H));
+    let width = capsule_width(config.pill_elements);
+    if config.pill_position == PillPosition::Adaptive {
+        desc.push_str(&format!("; adaptive anchor={}", anchor.map(|a| a.strategy()).unwrap_or("screen")));
+    }
+    let mut p = anchor.and_then(|a| placement::place(a, geoms, width, PILL_H));
     if p.is_none() {
-        p = placement::place(Anchor::Mouse(mouse.x, mouse.y), geoms, PILL_W, PILL_H);
+        p = placement::place(Anchor::Mouse(mouse.x, mouse.y), geoms, width, PILL_H);
     }
     if let Some(p) = &p {
         let c = p.capsule;
